@@ -6,6 +6,7 @@
 避免手写时出错。
 """
 
+import re
 from pathlib import Path
 
 import timm
@@ -43,6 +44,22 @@ def is_image(path: Path) -> bool:
         return False
 
 
+def check_dir(folder: Path) -> None:
+    """确认文件夹存在；在 WSL / Linux 中误用了 Windows 路径时给出提示。"""
+    if folder.is_dir():
+        return
+    text = str(folder)
+    print(f"找不到文件夹：{text}")
+    if re.match(r"^[A-Za-z]:", text) or "\\" in text:
+        drive = text[0].lower()
+        rest = text[2:].replace("\\", "/").lstrip("/")
+        print("这看起来是 Windows 格式的路径。在 WSL 中，Windows 的磁盘挂载在 /mnt/<盘符>/ 下，例如：")
+        print(f"  /mnt/{drive}/{rest}")
+        print("如果路径里的反斜杠已经被 bash 吃掉了，请给路径加上引号，或用 wslpath 转换：")
+        print("  wslpath 'C:\\path\\to\\folder'")
+    raise SystemExit(1)
+
+
 def report_no_images(folder: Path) -> None:
     """找不到图片时，列出文件夹里实际有什么，方便排查。"""
     entries = sorted(folder.rglob("*"))[:10]
@@ -68,6 +85,7 @@ def load_labeled_images(root: Path, exclude: set[Path] | None = None) -> list[tu
         按名称排序后的顺序就是类别编号。
     exclude 中的图片（例如已经用于校准的图片）会被跳过。
     """
+    check_dir(root)
     class_dirs = [d for d in root.iterdir() if d.is_dir()]
     if not class_dirs:
         raise SystemExit(f"{root} 中没有类别子文件夹")

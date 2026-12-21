@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from common import get_eval_transform, list_images, report_no_images
+from common import check_dir, get_eval_transform, list_images, report_no_images
 
 
 def main() -> None:
@@ -33,6 +33,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
+    check_dir(args.images)
     files = list_images(args.images)
     if not files:
         report_no_images(args.images)

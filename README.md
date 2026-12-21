@@ -54,6 +54,16 @@ uv run python evaluate.py --onnx models/resnet50.int8.onnx --imagenet D:\dataset
 - `export_onnx.py --no_pretrained`：用随机权重跑通流程（精度没有意义）
 - `export_onnx.py --checkpoint path\to\weights.pth`：加载本地权重（state_dict）
 
+## 在 WSL 中运行
+
+- Windows 的磁盘挂载在 `/mnt/<盘符>/` 下：`C:\datasets\val` → `/mnt/c/datasets/val`。
+  也可以用 `wslpath 'C:\datasets\val'` 转换（路径要加引号，否则反斜杠会被 bash 吃掉）。
+- WSL 读取 `/mnt/c` 下的文件比读取 Linux 自身目录慢得多。数据集较大时，建议先复制到 WSL 内：
+  `cp -r /mnt/c/datasets/imagenetv2-matched-frequency-format-val ~/datasets/`
+- WSL 中**不要**另外安装 Linux 版的 NVIDIA 显卡驱动，GPU 由 Windows 的驱动提供。
+  在 WSL 里运行 `nvidia-smi` 能看到显卡即可。
+- WSL 中构建的 TensorRT 引擎（`.engine`）不能拿到 Windows 上用；但量化后的 `.onnx` 文件可以直接复制给 Windows 端的 C# 程序。
+
 ## 数据集格式
 
 自动识别以下两种格式：
