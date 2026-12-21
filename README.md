@@ -28,7 +28,8 @@
 ## 运行步骤（以 ImageNetV2 为例）
 
 ImageNetV2 MatchedFrequency：1000 类 × 10 张 = 10,000 张。这里从中抽 500 张做校准，
-剩下的 9,500 张做评估（用 `--exclude` 保证两者不重叠）。
+再从剩下的 9,500 张里抽 500 张做评估（`--exclude` 保证两者不重叠；评估默认 500 张，
+用 `--max_images 0` 可评估全部）。固定的随机种子保证 FP16 和 INT8 评估的是同一批图片。
 
 ```bash
 uv sync
@@ -63,6 +64,19 @@ uv run python evaluate.py --onnx models/resnet50.int8.onnx --imagenet D:\dataset
 - WSL 中**不要**另外安装 Linux 版的 NVIDIA 显卡驱动，GPU 由 Windows 的驱动提供。
   在 WSL 里运行 `nvidia-smi` 能看到显卡即可。
 - WSL 中构建的 TensorRT 引擎（`.engine`）不能拿到 Windows 上用；但量化后的 `.onnx` 文件可以直接复制给 Windows 端的 C# 程序。
+
+## 评估结果
+
+`evaluate.py` 结束时会显示：
+
+- Top-1 / Top-5 精度
+- GPU 推理延迟（纯计算）：平均值、中位数、P99、吞吐量
+- 评估过程中的平均耗时：推理（含显存拷贝）、读图 + 预处理、总用时
+
+每次评估的结果会追加到 `results.csv`，方便对比 FP16 和 INT8。
+
+评估 INT8 模型时，TensorRT 会把 Q/DQ 的 FP16 尺度转换成 FP32（每个 Conv 两条提示）。
+这是无损转换，脚本会自动隐藏这些提示，只在最后显示隐藏了多少条。
 
 ## 数据集格式
 

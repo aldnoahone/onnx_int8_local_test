@@ -28,7 +28,29 @@ from PIL import Image
 
 from common import get_eval_transform, load_labeled_images
 
-LOGGER = trt.Logger(trt.Logger.WARNING)
+class FilteringLogger(trt.ILogger):
+    """只显示 WARNING 及以上的 TensorRT 日志，并屏蔽已知无害的提示。
+
+    ModelOpt 把 Q/DQ 的尺度（scale）存成 FP16，TensorRT 处理 INT8 卷积时会把它们转成 FP32，
+    每个 Conv 打印两条 "converting conv ... scales to fp32"。FP16 → FP32 是无损转换，不影响精度。
+    """
+
+    HARMLESS = ("scales to fp32",)
+
+    def __init__(self):
+        trt.ILogger.__init__(self)
+        self.suppressed = 0
+
+    def log(self, severity, msg):
+        if int(severity) > int(trt.ILogger.Severity.WARNING):   # 数值越大越不重要（INFO、VERBOSE）
+            return
+        if any(key in msg.lower() for key in self.HARMLESS):
+            self.suppressed += 1
+            return
+        print(f"[TensorRT] {msg}")
+
+
+LOGGER = FilteringLogger()
 
 
 def build_or_load_engine(onnx_path: Path, rebuild: bool) -> trt.ICudaEngine:
@@ -57,6 +79,8 @@ def build_or_load_engine(onnx_path: Path, rebuild: bool) -> trt.ICudaEngine:
         raise RuntimeError("引擎构建失败，请查看上方的 TensorRT 日志")
     engine_path.write_bytes(bytes(serialized))
     print(f"构建完成，用时 {time.perf_counter() - t0:.0f} 秒，已缓存到 {engine_path}")
+    if LOGGER.suppressed:
+        print(f"（已隐藏 {LOGGER.suppressed} 条 Q/DQ 尺度 FP16→FP32 的转换提示，属于无损转换，不影响精度）")
     return runtime.deserialize_cuda_engine(serialized)
 
 
@@ -100,16 +124,18 @@ class TrtRunner:
         self.stream.synchronize()
         return out.astype(np.float32)
 
-    def measure_latency(self, warmup: int = 20, iters: int = 200) -> float:
-        """只测 GPU 上的推理时间（不含读图和预处理），单位 ms / batch。"""
+    def measure_latency(self, warmup: int = 50, iters: int = 500) -> np.ndarray:
+        """只测 GPU 计算时间（不含读图、预处理和数据拷贝）。返回每次推理的耗时（ms / batch）。"""
         for _ in range(warmup):
             self.execute()
         self.stream.synchronize()
-        t0 = time.perf_counter()
-        for _ in range(iters):
+        times = np.empty(iters)
+        for i in range(iters):
+            t0 = time.perf_counter()
             self.execute()
-        self.stream.synchronize()
-        return (time.perf_counter() - t0) * 1000 / iters
+            self.stream.synchronize()
+            times[i] = (time.perf_counter() - t0) * 1000
+        return times
 
 
 def select_samples(root: Path, exclude_file: Path | None, max_images: int, seed: int):
@@ -131,35 +157,77 @@ def main() -> None:
     parser.add_argument("--exclude", type=Path, default=None,
                         help="要跳过的图片清单（prep_calib.py 生成的 calib.files.txt）")
     parser.add_argument("--model", default="resnet50", help="timm 模型名（用于取预处理配置）")
-    parser.add_argument("--max_images", type=int, default=0, help="评估图片数量上限；0 表示全部")
+    parser.add_argument("--max_images", type=int, default=500,
+                        help="评估图片数量（固定随机种子抽取，FP16 和 INT8 用的是同一批图片）；0 表示全部")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--rebuild", action="store_true", help="忽略缓存，重新构建引擎")
+    parser.add_argument("--results", type=Path, default=Path("results.csv"),
+                        help="把结果追加到这个 CSV 文件，方便对比多个模型")
     args = parser.parse_args()
 
     runner = TrtRunner(build_or_load_engine(args.onnx, args.rebuild))
-    print(f"\n推理延迟：{runner.measure_latency():.3f} ms / batch（batch={runner.batch_size}）\n")
+    bs = runner.batch_size
+
+    print("\n测量 GPU 推理延迟...")
+    gpu_ms = runner.measure_latency()
 
     transform = get_eval_transform(args.model)
     samples = select_samples(args.imagenet, args.exclude, args.max_images, args.seed)
     print(f"评估 {len(samples)} 张图片...")
 
     top1 = top5 = 0
-    bs = runner.batch_size
+    prep_s = infer_s = 0.0
+    t_start = time.perf_counter()
     for start in range(0, len(samples), bs):
         chunk = samples[start:start + bs]
+
+        t0 = time.perf_counter()
         x = np.stack([transform(Image.open(f).convert("RGB")).numpy() for f, _ in chunk])
         if len(chunk) < bs:  # 最后一批不足时补零，结果只取有效部分
             x = np.concatenate([x, np.zeros((bs - len(chunk), *x.shape[1:]), x.dtype)])
-        logits = runner.infer(x)[:len(chunk)]
+        t1 = time.perf_counter()
+        logits = runner.infer(x)[:len(chunk)]  # 含 CPU→GPU 拷贝、推理、GPU→CPU 拷贝
+        t2 = time.perf_counter()
+        prep_s += t1 - t0
+        infer_s += t2 - t1
+
         labels = np.array([label for _, label in chunk])
         pred5 = np.argsort(-logits, axis=1)[:, :5]
         top1 += int((pred5[:, 0] == labels).sum())
         top5 += int((pred5 == labels[:, None]).any(axis=1).sum())
+    total_s = time.perf_counter() - t_start
 
     n = len(samples)
-    print(f"\n模型：{args.onnx.name}")
-    print(f"Top-1 精度：{top1 / n * 100:.2f}%")
-    print(f"Top-5 精度：{top5 / n * 100:.2f}%")
+    n_batches = -(-n // bs)
+    gpu_mean = gpu_ms.mean()
+    acc1, acc5 = top1 / n * 100, top5 / n * 100
+
+    print("\n" + "=" * 56)
+    print(f"模型：{args.onnx.name}（batch={bs}）")
+    print(f"评估图片：{n} 张")
+    print("-" * 56)
+    print(f"Top-1 精度：{acc1:.2f}%")
+    print(f"Top-5 精度：{acc5:.2f}%")
+    print("-" * 56)
+    print("GPU 推理延迟（纯计算，{} 次测量）".format(len(gpu_ms)))
+    print(f"  平均 {gpu_mean:.3f} ms / batch = {gpu_mean / bs:.3f} ms / 张")
+    print(f"  中位数 {np.median(gpu_ms):.3f} ms，P99 {np.percentile(gpu_ms, 99):.3f} ms")
+    print(f"  吞吐量 {bs / gpu_mean * 1000:.0f} 张 / 秒")
+    print("评估过程中的平均耗时")
+    print(f"  推理（含显存拷贝）{infer_s / n_batches * 1000:.3f} ms / batch")
+    print(f"  读图 + 预处理    {prep_s / n * 1000:.2f} ms / 张")
+    print(f"  评估总用时       {total_s:.1f} 秒")
+    print("=" * 56)
+
+    new_file = not args.results.exists()
+    with args.results.open("a", encoding="utf-8") as f:
+        if new_file:
+            f.write("model,batch,images,top1,top5,gpu_ms_mean,gpu_ms_median,gpu_ms_p99,"
+                    "infer_ms_per_batch,prep_ms_per_image\n")
+        f.write(f"{args.onnx.name},{bs},{n},{acc1:.2f},{acc5:.2f},{gpu_mean:.3f},"
+                f"{np.median(gpu_ms):.3f},{np.percentile(gpu_ms, 99):.3f},"
+                f"{infer_s / n_batches * 1000:.3f},{prep_s / n * 1000:.2f}\n")
+    print(f"结果已追加到 {args.results}")
 
 
 if __name__ == "__main__":

@@ -11,3 +11,4 @@ models/
 *.engine
 trt_cache/
 *.files.txt
+results.csv
