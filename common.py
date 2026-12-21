@@ -9,6 +9,7 @@
 from pathlib import Path
 
 import timm
+from PIL import Image
 from timm.data import create_transform, resolve_data_config
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
@@ -25,9 +26,36 @@ def get_eval_transform(model_name: str):
     return create_transform(**get_data_config(model_name), is_training=False)
 
 
+def is_image(path: Path) -> bool:
+    """判断文件是不是图片。
+
+    扩展名是常见图片格式时直接认定；否则（例如没有扩展名的文件）读取文件头确认。
+    有些数据集（如部分 ImageNetV2 发布版本）的图片文件没有扩展名。
+    """
+    if not path.is_file() or path.name.startswith("."):
+        return False
+    if path.suffix.lower() in IMAGE_EXTS:
+        return True
+    try:
+        with Image.open(path) as img:  # 只读取文件头，不解码整张图，速度很快
+            return img.format is not None
+    except Exception:
+        return False
+
+
+def report_no_images(folder: Path) -> None:
+    """找不到图片时，列出文件夹里实际有什么，方便排查。"""
+    entries = sorted(folder.rglob("*"))[:10]
+    print(f"{folder} 中没有找到图片。前几个条目是：")
+    for e in entries:
+        print(f"  {'[文件夹] ' if e.is_dir() else ''}{e.relative_to(folder)}")
+    if not entries:
+        print("  （文件夹是空的，请检查路径是否正确）")
+
+
 def list_images(folder: Path) -> list[Path]:
     """递归列出文件夹里的所有图片，按路径排序以保证结果可复现。"""
-    return sorted(p for p in folder.rglob("*") if p.suffix.lower() in IMAGE_EXTS)
+    return sorted(p for p in folder.rglob("*") if is_image(p))
 
 
 def load_labeled_images(root: Path, exclude: set[Path] | None = None) -> list[tuple[Path, int]]:
@@ -58,8 +86,11 @@ def load_labeled_images(root: Path, exclude: set[Path] | None = None) -> list[tu
         (f, labels[d])
         for d in sorted(class_dirs, key=lambda d: labels[d])
         for f in sorted(d.iterdir())
-        if f.suffix.lower() in IMAGE_EXTS and f.resolve() not in exclude
+        if is_image(f) and f.resolve() not in exclude
     ]
     if exclude:
         print(f"已排除 {len(exclude)} 张用于校准的图片")
+    if not samples:
+        report_no_images(root)
+        raise SystemExit(1)
     return samples

@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from common import get_eval_transform, list_images
+from common import get_eval_transform, list_images, report_no_images
 
 
 def main() -> None:
@@ -35,7 +35,8 @@ def main() -> None:
 
     files = list_images(args.images)
     if not files:
-        raise SystemExit(f"{args.images} 中没有找到图片")
+        report_no_images(args.images)
+        raise SystemExit(1)
     if len(files) > args.size:
         files = random.Random(args.seed).sample(files, args.size)
     print(f"使用 {len(files)} 张图片生成校准数据")
