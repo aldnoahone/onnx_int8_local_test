@@ -1,0 +1,12 @@
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+
+# 生成的模型、数据和引擎（体积大，不要上传）
+models/
+*.onnx
+*.onnx.data
+*.npy
+*.engine
+trt_cache/

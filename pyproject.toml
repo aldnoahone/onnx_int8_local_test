@@ -1,0 +1,37 @@
+[project]
+name = "onnx-ptq-local"
+version = "0.1.0"
+description = "不使用 Docker 复刻 NVIDIA Model-Optimizer examples/onnx_ptq（Windows + CUDA 13）"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "nvidia-modelopt[onnx]",
+    "onnxruntime-gpu[cuda,cudnn]>=1.27",  # 1.27 起默认是 CUDA 13 版本
+    "cupy-cuda13x",                       # evaluate.py 用它管理显存；ModelOpt 的 INT4 量化也会用到
+    "tensorrt-cu13==10.*",                # 主版本与 C# 端 ONNX Runtime 的 TensorRT EP 保持一致
+    "torch",                              # Windows 上默认装 CPU 版即可：只用于导出 ONNX
+    "torchvision",
+    "timm",
+    "onnx",
+    "onnxscript",                         # torch.onnx.export(dynamo=True) 需要
+    "onnxconverter-common",               # 生成 FP16 基准模型
+    "pillow",
+    "numpy",
+]
+
+[tool.uv]
+# ModelOpt 的 [onnx] 附加依赖在部分平台上默认是 CUDA 12 的组合（onnxruntime-gpu 旧版 + cupy-cuda12x），
+# 这里强制换成 CUDA 13 的版本。marker 永远不成立 = 不安装 cupy-cuda12x。
+override-dependencies = [
+    "onnxruntime-gpu[cuda,cudnn]>=1.27",
+    "cupy-cuda12x ; sys_platform == 'never'",
+]
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
+explicit = true  # 只有下面 sources 里指定的包才从 NVIDIA 源下载
+
+[tool.uv.sources]
+tensorrt-cu13 = { index = "nvidia" }
+tensorrt-cu13-libs = { index = "nvidia" }
+tensorrt-cu13-bindings = { index = "nvidia" }
