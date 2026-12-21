@@ -1,14 +1,14 @@
 """
-逐张比较两个模型的预测结果（evaluate.py 保存的 .preds.npz）。
+Compare the predictions of two models image by image (.preds.npz files saved by evaluate.py).
 
-为什么需要它：只看总体精度，FP16 是 75.2%、INT8 是 74.8%，很难判断这 0.4% 是量化造成的
-还是抽样波动。逐张比较可以看到：
-  - 两个模型对多少张图给出了相同的 top-1 预测（一致率）
-  - 有多少张是"FP16 对、INT8 错"，又有多少张是"FP16 错、INT8 对"
-  - 用 McNemar 检验判断精度差异是否显著（p 值越小，越说明差异不是偶然）
-  - 两个模型输出的 logits 有多接近（余弦相似度）
+Why: from overall accuracy alone (e.g. FP16 75.2% vs INT8 74.8%) it is hard to tell whether
+the 0.4% gap comes from quantization or from sampling noise. Comparing image by image shows:
+  - on how many images both models give the same top-1 prediction (agreement rate)
+  - how many images are "A right, B wrong" and how many are "A wrong, B right"
+  - a McNemar test: is the accuracy difference significant? (smaller p = less likely to be chance)
+  - how close the two models' logits are (cosine similarity)
 
-用法:
+Usage:
     uv run python compare_preds.py models/resnet50.fp16.preds.npz models/resnet50.int8.preds.npz
 """
 
@@ -25,7 +25,7 @@ def softmax(x: np.ndarray) -> np.ndarray:
 
 
 def mcnemar_p(b: int, c: int) -> float:
-    """McNemar 精确检验（双侧）。b、c 是两个模型"一对一错"的两类图片数。"""
+    """Exact two-sided McNemar test. b and c are the counts of the two "one right, one wrong" cases."""
     n = b + c
     if n == 0:
         return 1.0
@@ -35,14 +35,15 @@ def mcnemar_p(b: int, c: int) -> float:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("a", type=Path, help="基准模型的 .preds.npz（例如 FP16）")
-    parser.add_argument("b", type=Path, help="对比模型的 .preds.npz（例如 INT8）")
-    parser.add_argument("--show", type=int, default=10, help="列出前几张预测不一致的图片")
+    parser.add_argument("a", type=Path, help=".preds.npz of the reference model (e.g. FP16)")
+    parser.add_argument("b", type=Path, help=".preds.npz of the model to compare (e.g. INT8)")
+    parser.add_argument("--show", type=int, default=10, help="number of disagreeing images to list")
     args = parser.parse_args()
 
     A, B = np.load(args.a), np.load(args.b)
     if not np.array_equal(A["files"], B["files"]):
-        raise SystemExit("两个文件评估的图片不同。请用相同的 --imagenet、--exclude、--max_images、--seed 重新评估。")
+        raise SystemExit("The two files were evaluated on different images. Re-run evaluate.py with the same "
+                         "--imagenet, --exclude, --max_images and --seed.")
 
     labels = A["labels"]
     la, lb = A["logits"], B["logits"]
@@ -60,33 +61,34 @@ def main() -> None:
     conf_diff = np.abs(prob_a[np.arange(n), pa] - prob_b[np.arange(n), pa])
 
     name_a, name_b = args.a.name.replace(".preds.npz", ""), args.b.name.replace(".preds.npz", "")
-    print("=" * 60)
-    print(f"A = {name_a}\nB = {name_b}\n图片数：{n}")
-    print("-" * 60)
-    print(f"Top-1 精度         A {ca.mean() * 100:6.2f}%    B {cb.mean() * 100:6.2f}%    "
-          f"差 {(cb.mean() - ca.mean()) * 100:+.2f}%")
-    print(f"Top-1 预测一致率   {(pa == pb).mean() * 100:.2f}%（{int((pa != pb).sum())} 张不一致）")
-    print("-" * 60)
-    print("                  B 正确    B 错误")
-    print(f"  A 正确      {both_right:8d}  {a_only:8d}")
-    print(f"  A 错误      {b_only:8d}  {both_wrong:8d}")
+    print("=" * 64)
+    print(f"A = {name_a}\nB = {name_b}\nImages: {n}")
+    print("-" * 64)
+    print(f"Top-1 accuracy      A {ca.mean() * 100:6.2f}%    B {cb.mean() * 100:6.2f}%    "
+          f"diff {(cb.mean() - ca.mean()) * 100:+.2f}%")
+    print(f"Top-1 agreement     {(pa == pb).mean() * 100:.2f}% ({int((pa != pb).sum())} images differ)")
+    print("-" * 64)
+    print("                 B right   B wrong")
+    print(f"  A right     {both_right:8d}  {a_only:8d}")
+    print(f"  A wrong     {b_only:8d}  {both_wrong:8d}")
     p = mcnemar_p(a_only, b_only)
-    print(f"\nMcNemar 检验 p 值：{p:.3f}")
+    print(f"\nMcNemar test p-value: {p:.3f}")
     if p >= 0.05:
-        print("  → p ≥ 0.05：精度差异在统计上不显著，可以认为两者精度相当（差异可能只是偶然）。")
+        print("  -> p >= 0.05: the accuracy difference is not statistically significant;")
+        print("     the two models can be considered equally accurate (the gap may be chance).")
     else:
-        print("  → p < 0.05：精度差异显著，量化很可能确实造成了精度变化。")
-    print("-" * 60)
-    print(f"logits 余弦相似度    平均 {cos.mean():.5f}，最低 {cos.min():.5f}")
-    print(f"A 预测类别的置信度差  平均 {conf_diff.mean():.4f}，最大 {conf_diff.max():.4f}")
+        print("  -> p < 0.05: the accuracy difference is significant; quantization most likely changed accuracy.")
+    print("-" * 64)
+    print(f"Logit cosine similarity          mean {cos.mean():.5f}, min {cos.min():.5f}")
+    print(f"Confidence diff on A's top class mean {conf_diff.mean():.4f}, max {conf_diff.max():.4f}")
 
     diff = np.where(pa != pb)[0]
     if len(diff) and args.show:
-        print(f"\n预测不一致的图片（前 {min(args.show, len(diff))} 张）：")
-        print(f"  {'图片':<48} {'正确':>5} {'A':>5} {'B':>5}")
+        print(f"\nImages where the predictions differ (first {min(args.show, len(diff))}):")
+        print(f"  {'image':<48} {'label':>5} {'A':>5} {'B':>5}")
         for i in diff[: args.show]:
             print(f"  {A['files'][i]:<48} {labels[i]:>5} {pa[i]:>5} {pb[i]:>5}")
-    print("=" * 60)
+    print("=" * 64)
 
 
 if __name__ == "__main__":

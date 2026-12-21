@@ -1,140 +1,154 @@
 # onnx-ptq-local
 
-不使用 Docker，在 Windows + CUDA 13 + RTX 显卡上复刻 NVIDIA Model Optimizer 的 `examples/onnx_ptq` 流程：
+Reproduce NVIDIA Model Optimizer's `examples/onnx_ptq` workflow **without Docker**,
+on Windows or WSL / Linux with CUDA 13 and an RTX GPU:
 
-**导出 ONNX → 生成校准数据 → ModelOpt INT8 量化 → TensorRT 强类型引擎评估**
+**export ONNX → create calibration data → ModelOpt INT8 quantization → strongly typed TensorRT evaluation**
 
-默认模型是 timm 的 `resnet50`。其他 timm 分类模型（如 `vit_base_patch16_224`）只需在每一步加上 `--model <名称>`。
+The default model is timm's `resnet50`. For other timm classification models
+(e.g. `vit_base_patch16_224`), add `--model <name>` to every step.
 
-## 文件说明
+## Files
 
-| 文件 | 作用 | 对应官方脚本 |
+| File | Purpose | Official counterpart |
 |---|---|---|
-| `pyproject.toml` | uv 环境配置（CUDA 13 版 ONNX Runtime、cupy、TensorRT 10） | `requirements.txt` |
-| `common.py` | 共用的预处理（从 timm 读取模型自带的预处理配置） | — |
-| `export_onnx.py` | 导出 FP32 ONNX，可选生成 FP16 基准模型 | `download_example_onnx.py` |
-| `prep_calib.py` | 从本地图片文件夹生成 `calib.npy` | `image_prep.py` |
-| `quantize.py` | 调用 ModelOpt 做 INT8 / FP8 量化 | `python -m modelopt.onnx.quantization` |
-| `evaluate.py` | 构建强类型 TensorRT 引擎，评估 top-1/top-5 精度和延迟 | `evaluate.py` |
-| `trt_tools.py` | 引擎检查器（每层精度）和逐层耗时分析，供 `evaluate.py` 调用 | — |
-| `inspect_onnx.py` | 查看 ONNX 结构：算子统计、哪些层被量化、Q/DQ 尺度类型 | — |
-| `compare_preds.py` | 逐张比较两个模型的预测，判断精度差异是否显著 | — |
-| `check_trt_deps.py` | 检查 ONNX Runtime 的 TensorRT EP 需要哪个主版本的 TensorRT | — |
+| `pyproject.toml` | uv environment (CUDA 13 ONNX Runtime, cupy, TensorRT 10) | `requirements.txt` |
+| `common.py` | Shared preprocessing (read from the model's own timm config) and dataset loading | — |
+| `export_onnx.py` | Export the FP32 ONNX model, optionally an FP16 baseline | `download_example_onnx.py` |
+| `prep_calib.py` | Create `calib.npy` from a local image folder | `image_prep.py` |
+| `quantize.py` | INT8 / FP8 quantization with ModelOpt | `python -m modelopt.onnx.quantization` |
+| `evaluate.py` | Build a strongly typed TensorRT engine; top-1/top-5 accuracy and latency | `evaluate.py` |
+| `trt_tools.py` | Engine inspector (per-layer precision) and per-layer timing, used by `evaluate.py` | — |
+| `inspect_onnx.py` | ONNX structure: operator counts, which layers are quantized, Q/DQ scale types | — |
+| `compare_preds.py` | Compare two models image by image; is the accuracy difference significant? | — |
+| `check_trt_deps.py` | Windows only: which TensorRT major version ONNX Runtime's TensorRT EP needs | — |
 
-## 前提条件
+## Requirements
 
-- NVIDIA 显卡和驱动（`nvidia-smi` 显示的 CUDA Version ≥ 13.0）
-- CUDA Toolkit 13.x（`evaluate.py` 中的 cupy 需要；安装程序会自动设置 `CUDA_PATH`）
+- NVIDIA GPU and driver (`nvidia-smi` shows CUDA Version ≥ 13.0)
+- CUDA Toolkit 13.x (needed by cupy in `evaluate.py`)
 - [uv](https://docs.astral.sh/uv/)
-- 能访问 pypi.org 和 pypi.nvidia.com（内网可在外网执行 `uv sync` 后拷贝 `.venv`）
+- Access to pypi.org and pypi.nvidia.com (on an internal network, run `uv sync` on a machine
+  with internet access and copy `.venv`)
 
-## 运行步骤（以 ImageNetV2 为例）
+## Steps (example with ImageNetV2)
 
-ImageNetV2 MatchedFrequency：1000 类 × 10 张 = 10,000 张。这里从中抽 500 张做校准，
-再从剩下的 9,500 张里抽 500 张做评估（`--exclude` 保证两者不重叠；评估默认 500 张，
-用 `--max_images 0` 可评估全部）。固定的随机种子保证 FP16 和 INT8 评估的是同一批图片。
+ImageNetV2 MatchedFrequency has 1000 classes × 10 images = 10,000 images. Here 500 images are
+used for calibration and another 500 of the remaining 9,500 for evaluation (`--exclude` keeps
+the two sets apart; evaluation uses 500 images by default, `--max_images 0` evaluates all).
+A fixed random seed makes sure FP16 and INT8 are evaluated on the same images.
 
 ```bash
 uv sync
 
-# 1. 导出 FP32 模型，并生成 FP16 基准模型
+# 1. Export the FP32 model and create the FP16 baseline
 uv run python export_onnx.py --out models/resnet50.onnx --fp16
 
-# 2. 生成校准数据，同时生成校准图片清单 calib.files.txt
-uv run python prep_calib.py --images D:\datasets\imagenetv2-matched-frequency-format-val --size 500 --out calib.npy
+# 2. Create calibration data and the list of calibration images (calib.files.txt)
+uv run python prep_calib.py --images /path/to/imagenetv2-matched-frequency-format-val --size 500 --out calib.npy
 
-# 3. INT8 量化
+# 3. INT8 quantization
 uv run python quantize.py --onnx models/resnet50.onnx --calib calib.npy --out models/resnet50.int8.onnx
 
-# 4. 分别评估 FP16 基准和 INT8 模型（跳过校准用过的图片）
-uv run python evaluate.py --onnx models/resnet50.fp16.onnx --imagenet D:\datasets\imagenetv2-matched-frequency-format-val --exclude calib.files.txt
-uv run python evaluate.py --onnx models/resnet50.int8.onnx --imagenet D:\datasets\imagenetv2-matched-frequency-format-val --exclude calib.files.txt
+# 4. Evaluate the FP16 baseline and the INT8 model (skipping the calibration images)
+uv run python evaluate.py --onnx models/resnet50.fp16.onnx --imagenet /path/to/imagenetv2-matched-frequency-format-val --exclude calib.files.txt
+uv run python evaluate.py --onnx models/resnet50.int8.onnx --imagenet /path/to/imagenetv2-matched-frequency-format-val --exclude calib.files.txt
 ```
 
-如果有 ImageNet 官方训练集和验证集，就用训练集做校准、验证集做评估，不需要 `--exclude`。
+If you have the official ImageNet train and val sets, calibrate on train and evaluate on val;
+`--exclude` is not needed then.
 
-无法下载预训练权重时：
+If pretrained weights cannot be downloaded:
 
-- `export_onnx.py --no_pretrained`：用随机权重跑通流程（精度没有意义）
-- `export_onnx.py --checkpoint path\to\weights.pth`：加载本地权重（state_dict）
+- `export_onnx.py --no_pretrained`: run the pipeline with random weights (accuracy is meaningless)
+- `export_onnx.py --checkpoint path/to/weights.pth`: load local weights (state_dict)
 
-## 学习用的分析工具
+## Evaluation output
+
+At the end, `evaluate.py` prints:
+
+- Top-1 / top-5 accuracy
+- GPU latency (compute only): mean, median, P99, throughput
+- Average time during evaluation: inference (incl. GPU copies), image loading + preprocessing, total time
+
+Each result is appended to `results.csv` so FP16 and INT8 can be compared side by side.
+
+When the INT8 model is built, TensorRT converts the FP16 Q/DQ scales to FP32 (two messages per Conv).
+Only the scale factors are converted - weights, activations and the multiply-accumulate work stay INT8 -
+and FP16 → FP32 is lossless. The script hides these messages and only reports how many were hidden.
+
+## Analysis tools for learning
 
 ```bash
-# 量化前后的 ONNX 结构对比：哪些算子被插入了 Q/DQ，哪些计算层保留了高精度
+# ONNX structure before and after quantization: where Q/DQ was inserted, which compute layers stayed high precision
 uv run python inspect_onnx.py models/resnet50.onnx models/resnet50.int8.onnx
 
-# 引擎检查器 + 逐层耗时（只分析，不评估精度）
+# Engine inspector + per-layer timing (analysis only, no accuracy evaluation)
 uv run python evaluate.py --onnx models/resnet50.int8.onnx --inspect --profile --no_eval
 uv run python evaluate.py --onnx models/resnet50.fp16.onnx --inspect --profile --no_eval
 
-# 逐张比较 FP16 和 INT8 的预测（先分别用 evaluate.py 评估，会自动保存 .preds.npz）
+# Compare FP16 and INT8 image by image (evaluate both first; .preds.npz files are saved automatically)
 uv run python compare_preds.py models/resnet50.fp16.preds.npz models/resnet50.int8.preds.npz
 ```
 
-- `--inspect`：每层实际使用的精度、没有用上 INT8 的计算层、Reformat（格式转换）层数量。
-  完整信息另存为 `<模型>.layers.json`。加 `--inspect_all` 显示逐层明细。
-- `--profile`：最慢的 15 层，以及 INT8 / FP16 层各占多少时间。
-- `compare_preds.py`：预测一致率、"一个对一个错"的图片数，以及 McNemar 检验 p 值
-  （p ≥ 0.05 说明精度差异在统计上不显著）。
-- 用旧版脚本构建的缓存引擎没有逐层信息，需要加 `--rebuild` 重新构建。
+- `--inspect`: precision actually used by each layer, compute layers not running in INT8, and the number
+  of Reformat (format conversion) layers. The full information is saved as `<model>.layers.json`.
+  `--inspect_all` adds a per-layer listing.
+- `--profile`: the 15 slowest layers and the share of time spent in INT8 / FP16 layers.
+- `compare_preds.py`: agreement rate, number of "one right, one wrong" images, and a McNemar test
+  p-value (p ≥ 0.05 means the accuracy difference is not statistically significant).
+- Engines cached by older versions of the script have no per-layer information; rebuild with `--rebuild`.
 
-其他推荐工具（不需要写进项目依赖，用 `uv run --with` 临时使用）：
+Other useful tools (no need to add them to the project; use them temporarily with `uv run --with`):
 
-- Netron：图形化查看 ONNX 结构。`uv run --with netron netron models/resnet50.int8.onnx`，
-  然后在浏览器打开显示的地址（WSL 中在 Windows 浏览器打开 `http://localhost:8080`）。
-- Polygraphy：NVIDIA 的模型调试工具，可以比较 ONNX Runtime 和 TensorRT 的逐层输出，
-  定位精度问题。`uv run --with polygraphy polygraphy inspect model models/resnet50.int8.onnx`
+- Netron: visualize the ONNX graph. `uv run --with netron netron models/resnet50.int8.onnx`,
+  then open the address it prints (from WSL, open `http://localhost:8080` in a Windows browser).
+- Polygraphy: NVIDIA's model debugging tool. It can compare layer outputs between ONNX Runtime and
+  TensorRT to locate accuracy problems. `uv run --with polygraphy polygraphy inspect model models/resnet50.int8.onnx`
 
-## 在 WSL 中运行
+## Running in WSL
 
-- Windows 的磁盘挂载在 `/mnt/<盘符>/` 下：`C:\datasets\val` → `/mnt/c/datasets/val`。
-  也可以用 `wslpath 'C:\datasets\val'` 转换（路径要加引号，否则反斜杠会被 bash 吃掉）。
-- WSL 读取 `/mnt/c` 下的文件比读取 Linux 自身目录慢得多。数据集较大时，建议先复制到 WSL 内：
+- Windows drives are mounted under `/mnt/<drive>/`: `C:\datasets\val` → `/mnt/c/datasets/val`.
+  You can also convert a path with `wslpath 'C:\datasets\val'` (quote it, or bash removes the backslashes).
+- Reading files under `/mnt/c` from WSL is much slower than reading WSL's own file system.
+  For large datasets, copy them into WSL first:
   `cp -r /mnt/c/datasets/imagenetv2-matched-frequency-format-val ~/datasets/`
-- WSL 中**不要**另外安装 Linux 版的 NVIDIA 显卡驱动，GPU 由 Windows 的驱动提供。
-  在 WSL 里运行 `nvidia-smi` 能看到显卡即可。
-- WSL 中构建的 TensorRT 引擎（`.engine`）不能拿到 Windows 上用；但量化后的 `.onnx` 文件可以直接复制给 Windows 端的 C# 程序。
+- Do **not** install a Linux NVIDIA driver inside WSL; the GPU is provided by the Windows driver.
+  If `nvidia-smi` in WSL shows the GPU, everything is fine.
+- Create a separate `.venv` with `uv sync` inside WSL; a Windows `.venv` cannot be used in WSL and vice versa.
+- TensorRT engines (`.engine`) built in WSL cannot be used on Windows, but the quantized `.onnx`
+  file can be copied to the Windows C# application as is.
 
-## 评估结果
+## Dataset layout
 
-`evaluate.py` 结束时会显示：
-
-- Top-1 / Top-5 精度
-- GPU 推理延迟（纯计算）：平均值、中位数、P99、吞吐量
-- 评估过程中的平均耗时：推理（含显存拷贝）、读图 + 预处理、总用时
-
-每次评估的结果会追加到 `results.csv`，方便对比 FP16 和 INT8。
-
-评估 INT8 模型时，TensorRT 会把 Q/DQ 的 FP16 尺度转换成 FP32（每个 Conv 两条提示）。
-这是无损转换，脚本会自动隐藏这些提示，只在最后显示隐藏了多少条。
-
-## 数据集格式
-
-自动识别以下两种格式：
+Both layouts are detected automatically:
 
 ```
-imagenetv2-matched-frequency-format-val/      ImageNetV2：文件夹名就是类别编号
-  0/  *.jpeg
-  1/  *.jpeg
+imagenetv2-matched-frequency-format-val/      ImageNetV2: the folder name is the class index
+  0/  images
+  1/  images
   ...
   999/
 
-val/                                          ImageNet 官方验证集：WordNet ID 文件夹
+val/                                          Official ImageNet val: WordNet ID folders
   n01440764/  *.JPEG
   n01443537/  *.JPEG
-  ...（按名称排序后的顺序即类别编号）
+  ...                                         (sorted order of the names = class index)
 ```
 
-ImageNetV2 是按原 ImageNet 流程重新采集的测试集，难度更高，精度通常会比 ImageNet 官方验证集低一截。
-量化评估看的是 **FP16 与 INT8 之间的差距**，不必和论文中的 ImageNet 精度直接比较。
+Image files without an extension are also detected (the file header is checked).
 
-## 注意事项
+ImageNetV2 is a new test set collected with the original ImageNet procedure and is harder; accuracy is
+usually noticeably lower than on the official ImageNet val set. For quantization, what matters is the
+**gap between FP16 and INT8**, not a comparison with published ImageNet numbers.
 
-- **对比基准是 FP16，不是 FP32**：ModelOpt 默认把 FP32 模型中未量化的部分转成 FP16。
-- **强类型引擎**：TensorRT 严格按照 ONNX 中的精度执行，所以 FP16 基准要用 `.fp16.onnx`。
-- **校准时默认不用 TensorRT EP**（`--eps cuda:0 cpu`），避免校准阶段依赖 TensorRT 的 DLL。
-- **校准数据至少 500 张**，并且预处理必须和评估时完全一致（脚本统一使用 `common.py`）。
-- **引擎缓存（`.engine`）与显卡型号、TensorRT 版本绑定**，更换后加 `--rebuild`。
-- **TensorRT 主版本**：`pyproject.toml` 中锁定为 `10.*`。如果 `uv run --with pefile python check_trt_deps.py` 显示需要 `nvinfer_11.dll`，改成 `11.*`。
-- 量化后的 `.int8.onnx` 也可以在 C# 中用 ONNX Runtime + TensorRT EP 运行。
+## Notes
+
+- **The baseline is FP16, not FP32**: ModelOpt converts the non-quantized parts of an FP32 model to FP16 by default.
+- **Strongly typed engines**: TensorRT runs exactly the precisions in the ONNX file, so the FP16 baseline uses `.fp16.onnx`.
+- **TensorRT EP is not used for calibration by default** (`--eps cuda:0 cpu`), so calibration does not depend on TensorRT libraries.
+- **Use at least 500 calibration images**, preprocessed exactly like the evaluation images (both use `common.py`).
+- **Cached engines (`.engine`) are tied to the GPU model and TensorRT version**; rebuild with `--rebuild` after changing either.
+- **TensorRT major version**: pinned to `10.*` in `pyproject.toml`. On Windows, if
+  `uv run --with pefile python check_trt_deps.py` reports `nvinfer_11.dll`, change it to `11.*`.
+- The quantized `.int8.onnx` can also be run from C# with ONNX Runtime + the TensorRT EP.

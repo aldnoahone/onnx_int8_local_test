@@ -1,26 +1,27 @@
 """
-第 4 步：把 ONNX 构建成 TensorRT 引擎，在 ImageNet 验证集上评估 top-1 / top-5 精度和推理延迟。
+Step 4: build a TensorRT engine from an ONNX model and evaluate top-1 / top-5 accuracy and latency.
 
-对应官方示例的 evaluate.py --engine_precision=stronglyTyped。
-"强类型（strongly typed）"的意思是：每一层的精度完全按 ONNX 文件里写的执行
-（FP16 层就用 FP16，Q/DQ 包围的层就用 INT8），TensorRT 不会自己改精度。
-所以 FP16 基准要用 FP16 的 ONNX 文件，INT8 要用 ModelOpt 量化后的 ONNX 文件。
+Corresponds to evaluate.py --engine_precision=stronglyTyped in the official example.
+"Strongly typed" means every layer runs in exactly the precision written in the ONNX file
+(FP16 layers in FP16, layers wrapped in Q/DQ in INT8); TensorRT does not change precisions.
+So the FP16 baseline needs the FP16 ONNX file, and INT8 needs the ModelOpt-quantized ONNX file.
 
-用法（分别评估 FP16 基准和 INT8 量化模型，对比结果）:
-    uv run python evaluate.py --onnx models/resnet50.fp16.onnx --imagenet D:\\datasets\\imagenet\\val
-    uv run python evaluate.py --onnx models/resnet50.int8.onnx --imagenet D:\\datasets\\imagenet\\val
+Usage (evaluate the FP16 baseline and the INT8 model, then compare):
+    uv run python evaluate.py --onnx models/resnet50.fp16.onnx --imagenet /path/to/val
+    uv run python evaluate.py --onnx models/resnet50.int8.onnx --imagenet /path/to/val
 
-支持两种数据集文件夹格式（详见 common.load_labeled_images）:
-    ImageNetV2：  imagenetv2-matched-frequency-format-val/0/ ... /999/   文件夹名 = 类别编号
-    ImageNet：    val/n01440764/ ... （1000 个 WordNet ID 文件夹，排序后的顺序 = 类别编号）
+Supported dataset layouts (see common.load_labeled_images):
+    ImageNetV2: imagenetv2-matched-frequency-format-val/0/ ... /999/   folder name = class index
+    ImageNet:   val/n01440764/ ...   (1000 WordNet ID folders; sorted order = class index)
 
-校准和评估只能用同一个数据集时，加 --exclude calib.files.txt 跳过已用于校准的图片。
+If calibration and evaluation use the same dataset, pass --exclude calib.files.txt to skip
+the images already used for calibration.
 
-学习用的分析选项（可以组合使用）:
-    --inspect / --inspect_all   引擎检查器：每层实际使用的精度（INT8 / FP16 ...）
-    --profile                   逐层耗时：哪些层最慢、各精度的层各占多少时间
-    --no_eval                   只做以上分析和测速，不评估精度
-每次评估都会保存逐张预测结果 <onnx>.preds.npz，用 compare_preds.py 比较两个模型。
+Analysis options for learning (can be combined):
+    --inspect / --inspect_all   engine inspector: precision actually used by each layer (INT8 / FP16 ...)
+    --profile                   per-layer timing: slowest layers, time spent per precision
+    --no_eval                   only run the analysis and latency measurement, skip accuracy
+Every evaluation saves per-image predictions to <onnx>.preds.npz; compare two models with compare_preds.py.
 """
 
 import argparse
@@ -35,11 +36,13 @@ from PIL import Image
 from common import get_eval_transform, load_labeled_images
 from trt_tools import inspect_engine, profile_layers
 
-class FilteringLogger(trt.ILogger):
-    """只显示 WARNING 及以上的 TensorRT 日志，并屏蔽已知无害的提示。
 
-    ModelOpt 把 Q/DQ 的尺度（scale）存成 FP16，TensorRT 处理 INT8 卷积时会把它们转成 FP32，
-    每个 Conv 打印两条 "converting conv ... scales to fp32"。FP16 → FP32 是无损转换，不影响精度。
+class FilteringLogger(trt.ILogger):
+    """Show TensorRT messages of severity WARNING and above, and hide known harmless ones.
+
+    ModelOpt stores Q/DQ scales in FP16. For INT8 convolutions TensorRT converts them to FP32
+    and prints two "converting conv ... scales to fp32" messages per Conv.
+    FP16 -> FP32 is lossless and does not affect accuracy.
     """
 
     HARMLESS = ("scales to fp32",)
@@ -49,7 +52,7 @@ class FilteringLogger(trt.ILogger):
         self.suppressed = 0
 
     def log(self, severity, msg):
-        if int(severity) > int(trt.ILogger.Severity.WARNING):   # 数值越大越不重要（INFO、VERBOSE）
+        if int(severity) > int(trt.ILogger.Severity.WARNING):   # larger value = less important (INFO, VERBOSE)
             return
         if any(key in msg.lower() for key in self.HARMLESS):
             self.suppressed += 1
@@ -61,40 +64,43 @@ LOGGER = FilteringLogger()
 
 
 def build_or_load_engine(onnx_path: Path, rebuild: bool) -> trt.ICudaEngine:
-    """构建强类型的 TensorRT 引擎，并缓存到 <onnx>.engine。"""
+    """Build a strongly typed TensorRT engine and cache it as <onnx>.engine."""
     engine_path = onnx_path.with_suffix(".engine")
     runtime = trt.Runtime(LOGGER)
 
     if engine_path.exists() and not rebuild:
-        print(f"读取已缓存的引擎：{engine_path}")
+        print(f"Loading cached engine: {engine_path}")
         return runtime.deserialize_cuda_engine(engine_path.read_bytes())
 
-    print(f"正在构建 TensorRT 引擎（可能需要几分钟）：{onnx_path}")
+    print(f"Building TensorRT engine (this can take a few minutes): {onnx_path}")
     builder = trt.Builder(LOGGER)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     parser = trt.OnnxParser(network, LOGGER)
     if not parser.parse_from_file(str(onnx_path)):
         errors = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
-        raise RuntimeError(f"ONNX 解析失败：\n{errors}")
+        raise RuntimeError(f"Failed to parse ONNX:\n{errors}")
 
     config = builder.create_builder_config()
-    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)  # 4 GB 工作空间
-    # 在引擎中记录每层的详细信息（精度、融合了哪些节点等），--inspect / --profile 需要它
+    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)  # 4 GB workspace
+    # Store detailed per-layer information in the engine (precision, fused nodes, ...).
+    # Needed by --inspect / --profile.
     config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
 
     t0 = time.perf_counter()
     serialized = builder.build_serialized_network(network, config)
     if serialized is None:
-        raise RuntimeError("引擎构建失败，请查看上方的 TensorRT 日志")
+        raise RuntimeError("Engine build failed - see the TensorRT messages above")
     engine_path.write_bytes(bytes(serialized))
-    print(f"构建完成，用时 {time.perf_counter() - t0:.0f} 秒，已缓存到 {engine_path}")
+    print(f"Build finished in {time.perf_counter() - t0:.0f} s, cached as {engine_path}")
     if LOGGER.suppressed:
-        print(f"（已隐藏 {LOGGER.suppressed} 条 Q/DQ 尺度 FP16→FP32 的转换提示，属于无损转换，不影响精度）")
+        print(f"(Hid {LOGGER.suppressed} messages about converting Q/DQ scales from FP16 to FP32. "
+              "This conversion is lossless and does not affect accuracy.)")
     return runtime.deserialize_cuda_engine(serialized)
 
 
 class TrtRunner:
-    """用 cupy 管理显存，执行 TensorRT 推理（假设模型只有一个输入、一个输出，形状固定）。"""
+    """Run TensorRT inference with cupy-managed GPU memory
+    (assumes one input and one output with fixed shapes)."""
 
     def __init__(self, engine: trt.ICudaEngine):
         self.engine = engine
@@ -106,7 +112,7 @@ class TrtRunner:
 
         self.in_shape = tuple(engine.get_tensor_shape(self.in_name))
         if any(d < 0 for d in self.in_shape):
-            raise ValueError(f"本脚本只支持固定输入形状，当前为 {self.in_shape}")
+            raise ValueError(f"Only fixed input shapes are supported, got {self.in_shape}")
         self.in_dtype = trt.nptype(engine.get_tensor_dtype(self.in_name))
         out_shape = tuple(self.context.get_tensor_shape(self.out_name))
         out_dtype = trt.nptype(engine.get_tensor_dtype(self.out_name))
@@ -117,8 +123,8 @@ class TrtRunner:
         self.context.set_tensor_address(self.out_name, self.d_out.data.ptr)
         self.stream = cp.cuda.Stream(non_blocking=True)
 
-        print(f"输入 {self.in_name}: {self.in_shape} {np.dtype(self.in_dtype).name}；"
-              f"输出 {self.out_name}: {out_shape} {np.dtype(out_dtype).name}")
+        print(f"Input {self.in_name}: {self.in_shape} {np.dtype(self.in_dtype).name}; "
+              f"output {self.out_name}: {out_shape} {np.dtype(out_dtype).name}")
 
     @property
     def batch_size(self) -> int:
@@ -126,7 +132,7 @@ class TrtRunner:
 
     @property
     def bindings(self) -> list[int]:
-        """按张量编号顺序排列的显存地址，供同步执行接口 execute_v2 使用。"""
+        """GPU addresses in tensor index order, for the synchronous execute_v2 call."""
         ptr = {self.in_name: self.d_in.data.ptr, self.out_name: self.d_out.data.ptr}
         return [ptr[n] for n in self.io_names]
 
@@ -141,7 +147,7 @@ class TrtRunner:
         return out.astype(np.float32)
 
     def measure_latency(self, warmup: int = 50, iters: int = 500) -> np.ndarray:
-        """只测 GPU 计算时间（不含读图、预处理和数据拷贝）。返回每次推理的耗时（ms / batch）。"""
+        """GPU compute time only (no image loading, preprocessing or copies). Returns ms per batch for each run."""
         for _ in range(warmup):
             self.execute()
         self.stream.synchronize()
@@ -169,25 +175,26 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--onnx", type=Path, required=True)
     parser.add_argument("--imagenet", type=Path, default=None,
-                        help="评估数据集文件夹（ImageNet 验证集或 ImageNetV2）")
+                        help="evaluation dataset folder (ImageNet val or ImageNetV2)")
     parser.add_argument("--exclude", type=Path, default=None,
-                        help="要跳过的图片清单（prep_calib.py 生成的 calib.files.txt）")
-    parser.add_argument("--model", default="resnet50", help="timm 模型名（用于取预处理配置）")
+                        help="list of images to skip (calib.files.txt created by prep_calib.py)")
+    parser.add_argument("--model", default="resnet50", help="timm model name (for the preprocessing config)")
     parser.add_argument("--max_images", type=int, default=500,
-                        help="评估图片数量（固定随机种子抽取，FP16 和 INT8 用的是同一批图片）；0 表示全部")
+                        help="number of images to evaluate, sampled with a fixed seed so FP16 and INT8 "
+                             "see the same images; 0 = all")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--rebuild", action="store_true", help="忽略缓存，重新构建引擎")
+    parser.add_argument("--rebuild", action="store_true", help="ignore the cached engine and rebuild it")
     parser.add_argument("--results", type=Path, default=Path("results.csv"),
-                        help="把结果追加到这个 CSV 文件，方便对比多个模型")
+                        help="append the results to this CSV file, to compare several models")
     parser.add_argument("--inspect", action="store_true",
-                        help="用引擎检查器显示每层实际使用的精度（INT8 / FP16 ...）")
-    parser.add_argument("--inspect_all", action="store_true", help="同 --inspect，并列出逐层明细")
-    parser.add_argument("--profile", action="store_true", help="测量每一层的耗时，显示最慢的层")
+                        help="engine inspector: show the precision actually used by each layer")
+    parser.add_argument("--inspect_all", action="store_true", help="like --inspect, plus a per-layer listing")
+    parser.add_argument("--profile", action="store_true", help="measure the time of each layer, show the slowest")
     parser.add_argument("--no_eval", action="store_true",
-                        help="只做检查 / 测速，不评估精度（不需要 --imagenet）")
+                        help="only inspect / measure latency, skip accuracy (no --imagenet needed)")
     args = parser.parse_args()
     if not args.no_eval and args.imagenet is None:
-        parser.error("评估精度需要 --imagenet；只想检查引擎时加 --no_eval")
+        parser.error("--imagenet is required for accuracy evaluation; add --no_eval to only inspect the engine")
 
     engine = build_or_load_engine(args.onnx, args.rebuild)
     runner = TrtRunner(engine)
@@ -198,24 +205,24 @@ def main() -> None:
         try:
             layer_prec = inspect_engine(engine, runner.context, args.onnx.with_suffix(".layers.json"),
                                         show_all=args.inspect_all)
-        except Exception as e:  # 检查失败不影响后面的评估
-            print(f"[检查器] 出错：{e}")
+        except Exception as e:  # a failed inspection must not stop the evaluation
+            print(f"[inspector] error: {e}")
     if args.profile:
         try:
             profile_layers(engine, runner.context, runner.bindings, layer_prec)
         except Exception as e:
-            print(f"[逐层耗时] 出错：{e}")
+            print(f"[profiler] error: {e}")
 
-    print("\n测量 GPU 推理延迟...")
+    print("\nMeasuring GPU latency...")
     gpu_ms = runner.measure_latency()
     if args.no_eval:
-        print(f"平均 {gpu_ms.mean():.3f} ms / batch，中位数 {np.median(gpu_ms):.3f} ms，"
-              f"P99 {np.percentile(gpu_ms, 99):.3f} ms（batch={bs}）")
+        print(f"Mean {gpu_ms.mean():.3f} ms / batch, median {np.median(gpu_ms):.3f} ms, "
+              f"P99 {np.percentile(gpu_ms, 99):.3f} ms (batch={bs})")
         return
 
     transform = get_eval_transform(args.model)
     samples = select_samples(args.imagenet, args.exclude, args.max_images, args.seed)
-    print(f"评估 {len(samples)} 张图片...")
+    print(f"Evaluating {len(samples)} images...")
 
     top1 = top5 = 0
     prep_s = infer_s = 0.0
@@ -226,10 +233,10 @@ def main() -> None:
 
         t0 = time.perf_counter()
         x = np.stack([transform(Image.open(f).convert("RGB")).numpy() for f, _ in chunk])
-        if len(chunk) < bs:  # 最后一批不足时补零，结果只取有效部分
+        if len(chunk) < bs:  # pad the last batch with zeros and keep only the valid results
             x = np.concatenate([x, np.zeros((bs - len(chunk), *x.shape[1:]), x.dtype)])
         t1 = time.perf_counter()
-        logits = runner.infer(x)[:len(chunk)]  # 含 CPU→GPU 拷贝、推理、GPU→CPU 拷贝
+        logits = runner.infer(x)[:len(chunk)]  # includes CPU->GPU copy, inference, GPU->CPU copy
         t2 = time.perf_counter()
         prep_s += t1 - t0
         infer_s += t2 - t1
@@ -246,22 +253,22 @@ def main() -> None:
     gpu_mean = gpu_ms.mean()
     acc1, acc5 = top1 / n * 100, top5 / n * 100
 
-    print("\n" + "=" * 56)
-    print(f"模型：{args.onnx.name}（batch={bs}）")
-    print(f"评估图片：{n} 张")
-    print("-" * 56)
-    print(f"Top-1 精度：{acc1:.2f}%")
-    print(f"Top-5 精度：{acc5:.2f}%")
-    print("-" * 56)
-    print("GPU 推理延迟（纯计算，{} 次测量）".format(len(gpu_ms)))
-    print(f"  平均 {gpu_mean:.3f} ms / batch = {gpu_mean / bs:.3f} ms / 张")
-    print(f"  中位数 {np.median(gpu_ms):.3f} ms，P99 {np.percentile(gpu_ms, 99):.3f} ms")
-    print(f"  吞吐量 {bs / gpu_mean * 1000:.0f} 张 / 秒")
-    print("评估过程中的平均耗时")
-    print(f"  推理（含显存拷贝）{infer_s / n_batches * 1000:.3f} ms / batch")
-    print(f"  读图 + 预处理    {prep_s / n * 1000:.2f} ms / 张")
-    print(f"  评估总用时       {total_s:.1f} 秒")
-    print("=" * 56)
+    print("\n" + "=" * 60)
+    print(f"Model: {args.onnx.name} (batch={bs})")
+    print(f"Images evaluated: {n}")
+    print("-" * 60)
+    print(f"Top-1 accuracy: {acc1:.2f}%")
+    print(f"Top-5 accuracy: {acc5:.2f}%")
+    print("-" * 60)
+    print(f"GPU latency (compute only, {len(gpu_ms)} runs)")
+    print(f"  mean   {gpu_mean:.3f} ms / batch = {gpu_mean / bs:.3f} ms / image")
+    print(f"  median {np.median(gpu_ms):.3f} ms, P99 {np.percentile(gpu_ms, 99):.3f} ms")
+    print(f"  throughput {bs / gpu_mean * 1000:.0f} images / s")
+    print("Average time during evaluation")
+    print(f"  inference (incl. GPU copies) {infer_s / n_batches * 1000:.3f} ms / batch")
+    print(f"  image loading + preprocessing {prep_s / n * 1000:.2f} ms / image")
+    print(f"  total evaluation time         {total_s:.1f} s")
+    print("=" * 60)
 
     new_file = not args.results.exists()
     with args.results.open("a", encoding="utf-8") as f:
@@ -271,9 +278,9 @@ def main() -> None:
         f.write(f"{args.onnx.name},{bs},{n},{acc1:.2f},{acc5:.2f},{gpu_mean:.3f},"
                 f"{np.median(gpu_ms):.3f},{np.percentile(gpu_ms, 99):.3f},"
                 f"{infer_s / n_batches * 1000:.3f},{prep_s / n * 1000:.2f}\n")
-    print(f"结果已追加到 {args.results}")
+    print(f"Results appended to {args.results}")
 
-    # 保存每张图片的输出，用 compare_preds.py 逐张比较两个模型
+    # Save the output for every image, so compare_preds.py can compare two models image by image
     preds_path = args.onnx.with_suffix(".preds.npz")
     np.savez_compressed(
         preds_path,
@@ -281,7 +288,7 @@ def main() -> None:
         labels=np.array([label for _, label in samples]),
         files=np.array([f"{f.parent.name}/{f.name}" for f, _ in samples]),
     )
-    print(f"逐张预测结果已保存到 {preds_path}")
+    print(f"Per-image predictions saved to {preds_path}")
 
 
 if __name__ == "__main__":

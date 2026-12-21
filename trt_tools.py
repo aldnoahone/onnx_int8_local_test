@@ -1,13 +1,15 @@
 """
-TensorRT 引擎分析工具（evaluate.py 的 --inspect / --profile 会用到）。
+TensorRT engine analysis tools (used by evaluate.py --inspect / --profile).
 
-1. 引擎检查器（Engine Inspector）：列出引擎中每一层实际使用的精度（INT8 / FP16 / FP32 ...）。
-   注意：TensorRT 会把多个 ONNX 节点融合成一层，例如 "Conv + Relu" 或 "Conv + Add + Relu"，
-   所以引擎的层数通常比 ONNX 节点数少很多。
-2. 逐层耗时（IProfiler）：测量每一层花了多少时间，找出最慢的层。
+1. Engine Inspector: lists the precision actually used by every layer of the engine
+   (INT8 / FP16 / FP32 ...).
+   Note: TensorRT fuses several ONNX nodes into one layer, e.g. "Conv + Relu" or
+   "Conv + Add + Relu", so an engine usually has far fewer layers than the ONNX model has nodes.
+2. Per-layer timing (IProfiler): measures how long each layer takes and finds the slowest ones.
 
-要看到完整的逐层信息，引擎必须以 ProfilingVerbosity.DETAILED 构建（evaluate.py 已默认开启）。
-用旧版本脚本构建的缓存引擎只包含层名，需要加 --rebuild 重新构建。
+Full per-layer information requires an engine built with ProfilingVerbosity.DETAILED
+(evaluate.py enables it). Engines cached by older versions of the script only contain
+layer names - rebuild them with --rebuild.
 """
 
 import json
@@ -16,7 +18,7 @@ from pathlib import Path
 
 import tensorrt as trt
 
-# "Format/Datatype" 字段中的关键字 → 精度名称（按顺序匹配，先匹配到的优先）
+# Keyword in the "Format/Datatype" field -> precision name (checked in order, first match wins)
 _PRECISION_KEYS = [
     ("int8", "INT8"), ("fp8", "FP8"), ("int4", "INT4"), ("bf16", "BF16"),
     ("fp16", "FP16"), ("half", "FP16"), ("fp32", "FP32"), ("float", "FP32"),
@@ -43,19 +45,21 @@ def _short(name: str, width: int = 70) -> str:
 
 def inspect_engine(engine: trt.ICudaEngine, context: trt.IExecutionContext,
                    json_path: Path, show_all: bool = False) -> dict[str, str]:
-    """打印每层精度的汇总，并把完整信息保存为 JSON。返回 {层名: 输入精度}，供逐层耗时使用。"""
+    """Print a summary of per-layer precisions and save the full information as JSON.
+    Returns {layer name: input precision}, used by the per-layer timing."""
     inspector = engine.create_engine_inspector()
     inspector.execution_context = context
     info = json.loads(inspector.get_engine_information(trt.LayerInformationFormat.JSON))
-    json_path.write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
+    json_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
 
     layers = info.get("Layers", [])
     if layers and isinstance(layers[0], str):
-        print("[检查器] 这个引擎只记录了层名，没有精度信息。请加 --rebuild 重新构建引擎。")
+        print("[inspector] This engine only contains layer names, no precision information. "
+              "Rebuild it with --rebuild.")
         return {}
 
     print("\n" + "=" * 70)
-    print(f"引擎检查器：共 {len(layers)} 层（完整信息已保存到 {json_path}）")
+    print(f"Engine inspector: {len(layers)} layers (full information saved to {json_path})")
     print("=" * 70)
 
     by_type = defaultdict(Counter)
@@ -74,44 +78,44 @@ def inspect_engine(engine: trt.ICudaEngine, context: trt.IExecutionContext,
         if any(k in ltype.lower() for k in _COMPUTE_KEYWORDS) and in_prec != "INT8":
             not_int8_compute.append((ltype, in_prec, name))
 
-    print("\n按层类型和输入精度统计：")
+    print("\nLayer count by layer type and input precision:")
     precs = sorted({p for c in by_type.values() for p in c})
-    print(f"  {'层类型':<25}" + "".join(f"{p:>7}" for p in precs))
+    print(f"  {'Layer type':<28}" + "".join(f"{p:>7}" for p in precs))
     for ltype, cnt in sorted(by_type.items(), key=lambda kv: -sum(kv[1].values())):
         print(f"  {ltype:<28}" + "".join(f"{cnt.get(p, 0):>7}" for p in precs))
 
     n_reformat = sum(1 for r in rows if "reformat" in r[0].lower())
     if n_reformat:
-        print(f"\nReformat 层：{n_reformat} 个。它们负责在不同精度或内存布局之间转换数据，")
-        print("  本身不做有用的计算。数量多说明精度切换频繁，会拖慢速度。")
+        print(f"\nReformat layers: {n_reformat}. They convert data between precisions or memory layouts")
+        print("  and do no useful computation. Many of them mean frequent precision switches, which costs time.")
 
     if "INT8" not in layer_prec.values():
-        print("\n这个引擎没有 INT8 层（FP16 / FP32 基准模型属于正常情况）。")
+        print("\nThis engine has no INT8 layers (expected for an FP16 / FP32 baseline).")
     elif not_int8_compute:
-        print(f"\n没有使用 INT8 的计算层（卷积 / 矩阵乘）：{len(not_int8_compute)} 个")
+        print(f"\nCompute layers (convolution / matrix multiply) NOT running in INT8: {len(not_int8_compute)}")
         for ltype, prec, name in not_int8_compute:
             print(f"  [{prec:>5}] {ltype:<22} {_short(name, 60)}")
-        print("  量化模型中出现这些层，通常是 ModelOpt 有意保留高精度（如最后的全连接层），")
-        print("  或者这一层缺少 Q/DQ 信息而退回了浮点计算。")
+        print("  In a quantized model these are usually layers that ModelOpt deliberately kept in high")
+        print("  precision (e.g. the final fully connected layer), or layers that fell back to floating")
+        print("  point because Q/DQ information was missing.")
     else:
-        print("\n所有卷积 / 矩阵乘层都在使用 INT8。")
+        print("\nAll convolution / matrix multiply layers run in INT8.")
 
     if show_all:
-        print(f"\n逐层明细（输入精度 → 输出精度）：")
+        print("\nPer-layer listing (input precision -> output precision):")
         for ltype, ins, outs, name in rows:
-            print(f"  {ltype:<22} {ins:>11} → {outs:<11} {_short(name, 60)}")
+            print(f"  {ltype:<22} {ins:>11} -> {outs:<11} {_short(name, 60)}")
     else:
-        print("\n（加 --inspect_all 可查看逐层明细）")
+        print("\n(add --inspect_all for a per-layer listing)")
     return layer_prec
 
 
 class LayerProfiler(trt.IProfiler):
-    """TensorRT 每执行完一层就回调一次，记录该层耗时。"""
+    """TensorRT calls report_layer_time after each layer; we accumulate the times."""
 
     def __init__(self):
         trt.IProfiler.__init__(self)
         self.total_ms = defaultdict(float)
-        self.runs = 0
 
     def report_layer_time(self, layer_name, ms):
         self.total_ms[layer_name] += ms
@@ -120,9 +124,9 @@ class LayerProfiler(trt.IProfiler):
 def profile_layers(engine: trt.ICudaEngine, context: trt.IExecutionContext,
                    bindings: list[int], layer_prec: dict[str, str],
                    iters: int = 50, top: int = 15) -> None:
-    """逐层测量耗时，显示最慢的若干层。"""
+    """Measure the time of every layer and show the slowest ones."""
     profiler = LayerProfiler()
-    for _ in range(5):                      # 热身（不计入统计）
+    for _ in range(5):                      # warm-up (not counted)
         context.execute_v2(bindings)
     context.profiler = profiler
     for _ in range(iters):
@@ -132,11 +136,11 @@ def profile_layers(engine: trt.ICudaEngine, context: trt.IExecutionContext,
     avg = {name: t / iters for name, t in profiler.total_ms.items()}
     total = sum(avg.values())
     print("\n" + "=" * 70)
-    print(f"逐层耗时（{iters} 次平均）：所有层合计 {total:.3f} ms")
+    print(f"Per-layer timing (average of {iters} runs): sum over all layers {total:.3f} ms")
     print("=" * 70)
-    print("注意：逐层测量会在每层之后同步 GPU，合计时间会比正常推理慢，")
-    print("      这里看的是各层之间的相对比例，不是绝对延迟。\n")
-    print(f"  {'耗时(ms)':>9} {'占比':>6} {'精度':>6}  层名")
+    print("Note: per-layer timing synchronizes the GPU after every layer, so the sum is higher than")
+    print("      normal inference latency. Look at the relative share of each layer, not absolute values.\n")
+    print(f"  {'time(ms)':>9} {'share':>6} {'prec':>6}  layer")
     for name, ms in sorted(avg.items(), key=lambda kv: -kv[1])[:top]:
         prec = layer_prec.get(name, "")
         print(f"  {ms:>9.4f} {ms / total * 100:>5.1f}% {prec:>6}  {_short(name, 60)}")
@@ -145,6 +149,6 @@ def profile_layers(engine: trt.ICudaEngine, context: trt.IExecutionContext,
         by_prec = defaultdict(float)
         for name, ms in avg.items():
             by_prec[layer_prec.get(name, "?")] += ms
-        print("\n按输入精度汇总耗时：")
+        print("\nTime by input precision:")
         for prec, ms in sorted(by_prec.items(), key=lambda kv: -kv[1]):
-            print(f"  {prec:>6}: {ms:.3f} ms（{ms / total * 100:.1f}%）")
+            print(f"  {prec:>6}: {ms:.3f} ms ({ms / total * 100:.1f}%)")

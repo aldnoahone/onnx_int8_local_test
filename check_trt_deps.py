@@ -1,10 +1,10 @@
 """
-检查 onnxruntime_providers_tensorrt.dll 依赖哪些 DLL，
-从而确定应该安装哪个主版本的 TensorRT（nvinfer_10.dll 还是 nvinfer_11.dll）。
+Windows only: check which DLLs onnxruntime_providers_tensorrt.dll depends on, to find out
+which TensorRT major version to install (nvinfer_10.dll or nvinfer_11.dll).
 
-不需要 Visual Studio 的 dumpbin，用 pefile 读取 DLL 的导入表即可。
+No need for Visual Studio's dumpbin: pefile reads the DLL import table.
 
-用法（pefile 只临时使用，不会写入项目依赖）:
+Usage (pefile is used temporarily and is not added to the project dependencies):
     uv run --with pefile python check_trt_deps.py
 """
 
@@ -20,8 +20,9 @@ def main() -> None:
     dll_path = site_packages / "onnxruntime" / "capi" / "onnxruntime_providers_tensorrt.dll"
 
     if not dll_path.exists():
-        print(f"找不到 {dll_path}")
-        print("请确认安装的是 onnxruntime-gpu（而不是 CPU 版的 onnxruntime）。")
+        print(f"Not found: {dll_path}")
+        print("Make sure onnxruntime-gpu is installed (not the CPU-only onnxruntime package).")
+        print("On Linux / WSL this check does not apply (it reads a Windows DLL).")
         return
 
     pe = pefile.PE(str(dll_path), fast_load=True)
@@ -30,13 +31,13 @@ def main() -> None:
         pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"],
     ])
 
-    # 普通导入和延迟导入的 DLL 都要看
+    # Check both normal and delay-loaded imports
     names = set()
     for attr in ("DIRECTORY_ENTRY_IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT"):
         for entry in getattr(pe, attr, []):
             names.add(entry.dll.decode())
 
-    print(f"{dll_path.name} 依赖的 DLL：")
+    print(f"DLLs required by {dll_path.name}:")
     for name in sorted(names, key=str.lower):
         print(f"  {name}")
     print()
@@ -46,17 +47,17 @@ def main() -> None:
 
     if trt:
         major = re.search(r"\d+", trt[0]).group()
-        print(f"→ 需要 TensorRT {major}.x")
-        print(f'  在 pyproject.toml 中写成："tensorrt-cu13-libs=={major}.*"')
+        print(f"-> TensorRT {major}.x is required")
+        print(f'   In pyproject.toml use: "tensorrt-cu13=={major}.*"')
     else:
-        print("→ 导入表中没有 nvinfer_*.dll（可能是运行时才动态加载）。")
-        print("  请查看该版本 ONNX Runtime 的发布说明，确认它对应的 TensorRT 版本。")
+        print("-> No nvinfer_*.dll in the import table (it may be loaded dynamically at runtime).")
+        print("   Check the release notes of this ONNX Runtime version for the matching TensorRT version.")
 
     if cudart:
         cuda_major = re.search(r"\d+", cudart[0]).group()
-        print(f"→ 这个 ONNX Runtime 包是用 CUDA {cuda_major} 构建的")
+        print(f"-> This ONNX Runtime package was built with CUDA {cuda_major}")
         if cuda_major != "13":
-            print("  注意：不是 CUDA 13！TensorRT 包也要换成对应 CUDA 版本的（例如 tensorrt-cu12-libs）。")
+            print("   Note: not CUDA 13! Use the TensorRT package for that CUDA version (e.g. tensorrt-cu12).")
 
 
 if __name__ == "__main__":

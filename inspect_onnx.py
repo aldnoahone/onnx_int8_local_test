@@ -1,12 +1,13 @@
 """
-查看 ONNX 模型的结构，特别是 ModelOpt 量化后插入了哪些 Q/DQ 节点。
+Inspect the structure of an ONNX model, in particular the Q/DQ nodes inserted by ModelOpt.
 
-可以回答这些问题：
-  - 模型里有哪些算子、各有多少个？量化前后有什么变化？
-  - 哪些算子被量化了（输入来自 DequantizeLinear），哪些计算层保留了高精度？
-  - Q/DQ 的尺度（scale）是什么数据类型？输入输出是什么类型？
+Answers questions such as:
+  - Which operators does the model contain, and how many? What changed after quantization?
+  - Which operators are quantized (an input comes from DequantizeLinear), and which compute
+    layers stayed in high precision?
+  - What data type are the Q/DQ scales? What types are the inputs and outputs?
 
-用法（可以一次传入多个模型进行对比）:
+Usage (pass several models to compare them):
     uv run python inspect_onnx.py models/resnet50.onnx models/resnet50.int8.onnx
 """
 
@@ -38,7 +39,7 @@ def inspect(path: Path) -> None:
                         if n.op_type not in ("QuantizeLinear", "DequantizeLinear") and fed_by_dq(n))
     high_prec = [n for n in nodes if n.op_type in COMPUTE_OPS and not fed_by_dq(n)]
     scale_types = Counter(
-        dtype_name(inits[n.input[1]].data_type) if n.input[1] in inits else "（非常量）"
+        dtype_name(inits[n.input[1]].data_type) if n.input[1] in inits else "(not a constant)"
         for n in nodes if n.op_type == "DequantizeLinear"
     )
     opset = [o.version for o in model.opset_import if o.domain in ("", "ai.onnx")]
@@ -46,43 +47,46 @@ def inspect(path: Path) -> None:
     print("=" * 64)
     print(f"{path.name}   {path.stat().st_size / 2**20:.1f} MB   opset {opset[0] if opset else '?'}")
     print("=" * 64)
-    print("输入：", ", ".join(f"{i.name} {dtype_name(i.type.tensor_type.elem_type)}" for i in g.input))
-    print("输出：", ", ".join(f"{o.name} {dtype_name(o.type.tensor_type.elem_type)}" for o in g.output))
-    print(f"\n节点总数 {len(nodes)}，算子统计：")
+    print("Inputs: ", ", ".join(f"{i.name} {dtype_name(i.type.tensor_type.elem_type)}" for i in g.input))
+    print("Outputs:", ", ".join(f"{o.name} {dtype_name(o.type.tensor_type.elem_type)}" for o in g.output))
+    print(f"\n{len(nodes)} nodes in total. Operator counts:")
     for op, c in ops.most_common():
         print(f"  {op:<22}{c:>5}")
 
     n_q = ops.get("QuantizeLinear", 0)
     if not n_q and not ops.get("DequantizeLinear", 0):
-        print("\n没有 Q/DQ 节点：这是未量化的模型。")
+        print("\nNo Q/DQ nodes: this model is not quantized.")
         return
 
-    print(f"\nQ/DQ 节点：QuantizeLinear {n_q} 个，DequantizeLinear {ops.get('DequantizeLinear', 0)} 个")
-    print("DequantizeLinear 的 scale 类型：", dict(scale_types))
+    print(f"\nQ/DQ nodes: {n_q} QuantizeLinear, {ops.get('DequantizeLinear', 0)} DequantizeLinear")
+    print("DequantizeLinear scale types:", dict(scale_types))
 
-    # 权重有两种存法：浮点权重 + Q→DQ（构建引擎时才转成 INT8），或直接存 INT8 权重 + DQ
+    # Weights can be stored in two ways: float weights + Q->DQ (converted to INT8 when the
+    # TensorRT engine is built), or INT8 weights + DQ.
     q_on_float_w = [n for n in nodes if n.op_type == "QuantizeLinear" and n.input[0] in inits]
     dq_on_int8_w = [n for n in nodes if n.op_type == "DequantizeLinear" and n.input[0] in inits
                     and inits[n.input[0]].data_type == onnx.TensorProto.INT8]
     n_act = n_q - len(q_on_float_w)
-    print(f"  其中 激活值的 Q/DQ 约 {n_act} 对；权重的 Q/DQ：", end="")
+    print(f"  about {n_act} Q/DQ pairs on activations; weight Q/DQ: ", end="")
     if q_on_float_w:
         w_type = dtype_name(inits[q_on_float_w[0].input[0]].data_type)
-        print(f"{len(q_on_float_w)} 对，权重以 {w_type} 存储，构建 TensorRT 引擎时才转换成 INT8")
-        print("  （所以文件大小接近浮点模型；INT8 的省空间效果体现在引擎里，而不是 ONNX 文件里）")
+        print(f"{len(q_on_float_w)} pairs - weights are stored as {w_type} and converted to INT8 "
+              "when the TensorRT engine is built")
+        print("  (so the file is about as large as the float model; the INT8 size saving shows up in the")
+        print("   engine, not in the ONNX file)")
     elif dq_on_int8_w:
-        print(f"{len(dq_on_int8_w)} 个，权重已经以 INT8 存储在 ONNX 文件中")
+        print(f"{len(dq_on_int8_w)} - weights are already stored as INT8 in the ONNX file")
     else:
-        print("未检测到")
-    print("\n被量化的算子（至少一个输入来自 DequantizeLinear）：")
+        print("none detected")
+    print("\nQuantized operators (at least one input comes from DequantizeLinear):")
     for op, c in quantized.most_common():
         print(f"  {op:<22}{c:>5} / {ops[op]}")
     if high_prec:
-        print(f"\n保留高精度的计算层（Conv / MatMul / Gemm 中没有 Q/DQ 的）：{len(high_prec)} 个")
+        print(f"\nCompute layers kept in high precision (Conv / MatMul / Gemm without Q/DQ): {len(high_prec)}")
         for n in high_prec[:20]:
             print(f"  {n.op_type:<10} {n.name}")
     else:
-        print("\n所有 Conv / MatMul / Gemm 都已量化。")
+        print("\nAll Conv / MatMul / Gemm nodes are quantized.")
 
 
 def main() -> None:

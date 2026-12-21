@@ -3,14 +3,14 @@
 __pycache__/
 *.pyc
 
-# 生成的模型、数据和引擎（体积大，不要上传）
+# Generated models, data, engines and results (large or machine-specific - do not upload)
 models/
 *.onnx
 *.onnx.data
 *.npy
+*.npz
 *.engine
-trt_cache/
+*.layers.json
 *.files.txt
 results.csv
-*.npz
-*.layers.json
+trt_cache/
