@@ -6,9 +6,11 @@ the same preprocessing. We always read the model's own preprocessing config from
 (input size, resize interpolation, crop ratio, mean and std) instead of writing it by hand.
 """
 
+import json
 import re
 from pathlib import Path
 
+import numpy as np
 import timm
 from PIL import Image
 from timm.data import create_transform, resolve_data_config
@@ -23,8 +25,75 @@ def get_data_config(model_name: str) -> dict:
 
 
 def get_eval_transform(model_name: str):
-    """Return the evaluation transform (PIL image -> normalized CHW float32 tensor)."""
+    """Return the timm evaluation transform (PIL image -> normalized CHW float32 torch tensor)."""
     return create_transform(**get_data_config(model_name), is_training=False)
+
+
+_INTERPOLATION = {"nearest": Image.NEAREST, "bilinear": Image.BILINEAR, "bicubic": Image.BICUBIC}
+
+
+def make_custom_transform(cfg: dict):
+    """Preprocessing described by a JSON file (see preprocess_example.json), for your own models.
+
+    Keys (all optional except input_size):
+      input_size     [height, width]
+      resize         "direct" (resize to height x width, aspect ratio not kept) or
+                     "shorter_side_center_crop" (resize the shorter side to size / crop_pct, then center crop)
+      crop_pct       for "shorter_side_center_crop", default 0.875
+      interpolation  "bilinear" (default), "bicubic" or "nearest"
+      color          "RGB" (default), "BGR" (e.g. models trained with OpenCV) or "L" (grayscale, 1 channel)
+      scale          multiply pixel values (0-255) by this first; default 1/255 -> range 0..1
+      mean, std      per channel, applied after scaling: (x - mean) / std; default 0 and 1
+      layout         "CHW" (default, PyTorch) or "HWC"
+    """
+    h, w = cfg["input_size"]
+    mode = cfg.get("resize", "direct")
+    crop_pct = cfg.get("crop_pct", 0.875)
+    interp = _INTERPOLATION[cfg.get("interpolation", "bilinear")]
+    color = cfg.get("color", "RGB")
+    scale = float(cfg.get("scale", 1 / 255))
+    mean = np.array(cfg.get("mean", [0.0]), dtype=np.float32)
+    std = np.array(cfg.get("std", [1.0]), dtype=np.float32)
+    layout = cfg.get("layout", "CHW")
+    if mode not in ("direct", "shorter_side_center_crop"):
+        raise ValueError(f"Unknown resize mode: {mode}")
+
+    def transform(img: Image.Image) -> np.ndarray:
+        img = img.convert("L" if color == "L" else "RGB")
+        if mode == "direct":
+            img = img.resize((w, h), interp)
+        else:
+            target = round(min(h, w) / crop_pct)
+            iw, ih = img.size
+            r = target / min(iw, ih)
+            img = img.resize((max(w, round(iw * r)), max(h, round(ih * r))), interp)
+            iw, ih = img.size
+            left, top = (iw - w) // 2, (ih - h) // 2
+            img = img.crop((left, top, left + w, top + h))
+        x = np.asarray(img, dtype=np.float32)
+        if x.ndim == 2:
+            x = x[:, :, None]
+        if color == "BGR":
+            x = x[:, :, ::-1]
+        x = (x * scale - mean) / std
+        return np.ascontiguousarray(x.transpose(2, 0, 1) if layout == "CHW" else x, dtype=np.float32)
+
+    return transform
+
+
+def get_transform(model_name: str | None = None, preprocess: Path | None = None):
+    """Return a function: PIL image -> preprocessed float32 numpy array.
+
+    preprocess: JSON file for your own model (see make_custom_transform); otherwise the
+    preprocessing of the timm model `model_name` is used.
+    """
+    if preprocess is not None:
+        cfg = json.loads(Path(preprocess).read_text(encoding="utf-8"))
+        print(f"Preprocessing from {preprocess}: "
+              + ", ".join(f"{k}={v}" for k, v in cfg.items() if not k.startswith("_")))
+        return make_custom_transform(cfg)
+    tf = get_eval_transform(model_name)
+    return lambda img: tf(img.convert("RGB")).numpy()
 
 
 def is_image(path: Path) -> bool:

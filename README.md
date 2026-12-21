@@ -13,16 +13,21 @@ The default model is timm's `resnet50`. For other timm classification models
 | File | Purpose | Official counterpart |
 |---|---|---|
 | `pyproject.toml` | uv environment (CUDA 13 ONNX Runtime, cupy, TensorRT 10) | `requirements.txt` |
-| `common.py` | Shared preprocessing (read from the model's own timm config) and dataset loading | — |
+| `common.py` | Shared preprocessing (timm config, or a JSON file for your own model) and dataset loading | — |
+| `onnx_utils.py` | Shared ONNX helpers: saving (with > 2 GB support) and FP16 conversion | — |
+| `prepare_onnx.py` | **Your own model**: fix dynamic shapes of an existing ONNX file, create the FP16 baseline | — |
+| `preprocess_example.json` | Template describing your model's preprocessing | — |
 | `export_onnx.py` | Export the FP32 ONNX model, optionally an FP16 baseline | `download_example_onnx.py` |
 | `prep_calib.py` | Create `calib.npy` from a local image folder | `image_prep.py` |
 | `quantize.py` | INT8 / FP8 quantization with ModelOpt | `python -m modelopt.onnx.quantization` |
 | `evaluate.py` | Build a strongly typed TensorRT engine; top-1/top-5 accuracy and latency | `evaluate.py` |
 | `trt_tools.py` | Engine inspector (per-layer precision) and per-layer timing, used by `evaluate.py` | — |
 | `inspect_onnx.py` | ONNX structure: operator counts, which layers are quantized, Q/DQ scale types | — |
-| `compare_preds.py` | Compare two models image by image; is the accuracy difference significant? | — |
+| `compare_preds.py` | Classification: compare two models image by image; is the accuracy difference significant? | — |
+| `compare_outputs.py` | Any model: how far do the raw outputs (maps, scores, boxes ...) drift between two precisions? | — |
 | `summarize_results.py` | Table of FP32 / FP16 / INT8 / FP8 results from `results.csv`, with speed-up and accuracy change | — |
 | `run_pipeline.sh` | Linux / WSL: run all steps for one model and batch size; evaluates FP32, FP16, INT8 (optionally FP8) | — |
+| `run_pipeline_onnx.sh` | Linux / WSL: the same pipeline for your own ONNX model | — |
 | `check_trt_deps.py` | Windows only: which TensorRT major version ONNX Runtime's TensorRT EP needs | — |
 
 ## Requirements
@@ -89,6 +94,41 @@ FP8=1 INSPECT=1 ./run_pipeline.sh vit_large_patch16_224 32 ~/datasets/imagenetv2
 millisecond on a modern GPU, and the time is dominated by fixed per-layer overhead rather than
 arithmetic. INT8 then often brings no speed-up, or is even slower than FP16. The INT8 advantage shows up
 when the GPU has enough work: larger batch sizes and larger models.
+
+## Your own model (exported from PyTorch)
+
+Everything after the export works on any ONNX file. For your own model you provide three things:
+
+1. **The ONNX file.** `prepare_onnx.py` fixes a dynamic batch dimension (and, with `--shape`, other dynamic
+   dimensions) and creates the FP16 baseline. Only models with one input are supported.
+2. **The preprocessing**, in a JSON file (copy `preprocess_example.json`): input size, resize mode,
+   RGB/BGR/grayscale, scale, mean, std. It **must match the preprocessing used in training**.
+3. **Images.** Calibration: any folder with representative images (searched recursively).
+   Evaluation, two modes:
+   - **Classification with labels** (`--imagenet DIR`): one sub-folder per class. Classes are numbered by
+     sorted folder name, the same rule as `torchvision.datasets.ImageFolder`, so this matches training if
+     you trained with ImageFolder. `--output NAME` selects the class-score output if there are several.
+   - **Any other model** (`--images DIR`): detection, segmentation, anomaly detection ... No accuracy is
+     computed, but all outputs are saved, and `compare_outputs.py` shows how far FP16 / INT8 drift from FP32.
+     For one value per image (e.g. an anomaly score), `--threshold` counts how many OK/NG decisions flip.
+
+```bash
+# step by step
+uv run python prepare_onnx.py --onnx my_model.onnx --out models/my_model_bs1.onnx --batch_size 1 --fp16
+uv run python prep_calib.py --preprocess my_pre.json --images ~/data/calib --size 512 --out calib_my.npy
+uv run python quantize.py --onnx models/my_model_bs1.onnx --calib calib_my.npy --out models/my_model_bs1.int8.onnx
+uv run python evaluate.py --onnx models/my_model_bs1.onnx      --preprocess my_pre.json --images ~/data/test
+uv run python evaluate.py --onnx models/my_model_bs1.int8.onnx --preprocess my_pre.json --images ~/data/test
+uv run python compare_outputs.py models/my_model_bs1.preds.npz models/my_model_bs1.int8.preds.npz --threshold 0.5
+
+# or all at once (FP32, FP16, INT8 + comparison + summary table)
+./run_pipeline_onnx.sh my_classifier.onnx 8 my_pre.json ~/data/train ~/data/val
+LABELED=0 THRESHOLD=0.5 ./run_pipeline_onnx.sh supersimplenet.onnx 1 ssn_pre.json ~/data/good ~/data/test
+```
+
+Note for anomaly detection and other score-based models: a small change in the score can flip an OK/NG
+decision near the threshold, even when the outputs look "almost identical" on average. Always check the
+decisions (`--threshold`), not only the similarity numbers, and re-check the threshold after quantization.
 
 ## Evaluation output
 

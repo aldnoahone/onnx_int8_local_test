@@ -1,0 +1,11 @@
+{
+  "_comment": "Preprocessing for your own model. Must match what was used in training. Keys starting with _ are ignored.",
+  "input_size": [256, 256],
+  "resize": "direct",
+  "interpolation": "bilinear",
+  "color": "RGB",
+  "scale": 0.00392156862745098,
+  "mean": [0.485, 0.456, 0.406],
+  "std": [0.229, 0.224, 0.225],
+  "layout": "CHW"
+}

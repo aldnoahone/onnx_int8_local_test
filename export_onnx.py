@@ -15,15 +15,14 @@ local weights.
 """
 
 import argparse
-import warnings
 from pathlib import Path
 
 import onnx
 import timm
 import torch
-from onnxconverter_common import float16
 
 from common import get_data_config
+from onnx_utils import convert_fp16, save_onnx
 
 
 def export_fp32(model_name: str, out: Path, batch_size: int, opset: int,
@@ -47,25 +46,10 @@ def export_fp32(model_name: str, out: Path, batch_size: int, opset: int,
 
     # The new exporter may store weights in a separate .data file.
     # For models under 2 GB, merge everything into a single file for convenience.
-    data_file = out.with_name(out.name + ".data")
-    merged = onnx.load(str(out))          # external weights are loaded automatically
-    onnx.save(merged, str(out))           # no external data specified -> single file
-    if data_file.exists():
-        data_file.unlink()
+    save_onnx(onnx.load(str(out)), out)   # external weights are loaded automatically
 
     onnx.checker.check_model(str(out))
     print(f"FP32 model exported: {out} (batch={batch_size}, input {c}x{h}x{w}, opset={opset})")
-
-
-def convert_fp16(fp32_path: Path, fp16_path: Path) -> None:
-    model = onnx.load(str(fp32_path))
-    # Very small weights are clamped to the FP16 range with one warning each. This is normal; hide it.
-    warnings.filterwarnings("ignore", category=UserWarning, module="onnxconverter_common")
-    # keep_io_types=True: inputs and outputs stay FP32, so calibration and evaluation code
-    # does not need to care about precision.
-    model16 = float16.convert_float_to_float16(model, keep_io_types=True)
-    onnx.save(model16, str(fp16_path))
-    print(f"FP16 model created: {fp16_path}")
 
 
 def main() -> None:

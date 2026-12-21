@@ -17,6 +17,14 @@ Supported dataset layouts (see common.load_labeled_images):
 If calibration and evaluation use the same dataset, pass --exclude calib.files.txt to skip
 the images already used for calibration.
 
+Your own models (prepared with prepare_onnx.py):
+    --preprocess my_preprocess.json   preprocessing of your model instead of a timm config
+    --imagenet DIR                    classification with labels: one sub-folder per class, in the same
+                                      order as in training (sorted folder names, like torchvision ImageFolder)
+    --output NAME                     which output holds the class scores (default: the first output)
+    --images DIR                      any other model (detection, segmentation, anomaly detection ...):
+                                      no accuracy, but all outputs are saved; compare with compare_outputs.py
+
 Analysis options for learning (can be combined):
     --inspect / --inspect_all   engine inspector: precision actually used by each layer (INT8 / FP16 ...)
     --profile                   per-layer timing: slowest layers, time spent per precision
@@ -35,7 +43,7 @@ import numpy as np
 import tensorrt as trt
 from PIL import Image
 
-from common import get_eval_transform, load_labeled_images
+from common import check_dir, get_transform, list_images, load_labeled_images, report_no_images
 from trt_tools import inspect_engine, profile_layers
 
 
@@ -136,32 +144,36 @@ def build_or_load_engine(onnx_path: Path, rebuild: bool, tf32: bool = True) -> t
 
 
 class TrtRunner:
-    """Run TensorRT inference with cupy-managed GPU memory
-    (assumes one input and one output with fixed shapes)."""
+    """Run TensorRT inference with cupy-managed GPU memory.
+    The model must have exactly one input (the image batch, fixed shape); any number of outputs."""
 
     def __init__(self, engine: trt.ICudaEngine):
         self.engine = engine
         self.context = engine.create_execution_context()
-        names = [engine.get_tensor_name(i) for i in range(engine.num_io_tensors)]
-        self.io_names = names
-        self.in_name = next(n for n in names if engine.get_tensor_mode(n) == trt.TensorIOMode.INPUT)
-        self.out_name = next(n for n in names if engine.get_tensor_mode(n) == trt.TensorIOMode.OUTPUT)
+        self.io_names = [engine.get_tensor_name(i) for i in range(engine.num_io_tensors)]
+        inputs = [n for n in self.io_names if engine.get_tensor_mode(n) == trt.TensorIOMode.INPUT]
+        if len(inputs) != 1:
+            raise ValueError(f"Only models with one input are supported; this one has {len(inputs)}: {inputs}")
+        self.in_name = inputs[0]
+        self.out_names = [n for n in self.io_names if engine.get_tensor_mode(n) == trt.TensorIOMode.OUTPUT]
 
         self.in_shape = tuple(engine.get_tensor_shape(self.in_name))
         if any(d < 0 for d in self.in_shape):
-            raise ValueError(f"Only fixed input shapes are supported, got {self.in_shape}")
+            raise ValueError(f"Only fixed input shapes are supported, got {self.in_shape}. "
+                             "Fix the shape with prepare_onnx.py.")
         self.in_dtype = trt.nptype(engine.get_tensor_dtype(self.in_name))
-        out_shape = tuple(self.context.get_tensor_shape(self.out_name))
-        out_dtype = trt.nptype(engine.get_tensor_dtype(self.out_name))
 
-        self.d_in = cp.empty(self.in_shape, dtype=self.in_dtype)
-        self.d_out = cp.empty(out_shape, dtype=out_dtype)
-        self.context.set_tensor_address(self.in_name, self.d_in.data.ptr)
-        self.context.set_tensor_address(self.out_name, self.d_out.data.ptr)
+        self.buffers = {self.in_name: cp.empty(self.in_shape, dtype=self.in_dtype)}
+        for n in self.out_names:
+            shape = tuple(self.context.get_tensor_shape(n))
+            self.buffers[n] = cp.empty(shape, dtype=trt.nptype(engine.get_tensor_dtype(n)))
+        for n, buf in self.buffers.items():
+            self.context.set_tensor_address(n, buf.data.ptr)
         self.stream = cp.cuda.Stream(non_blocking=True)
 
-        print(f"Input {self.in_name}: {self.in_shape} {np.dtype(self.in_dtype).name}; "
-              f"output {self.out_name}: {out_shape} {np.dtype(out_dtype).name}")
+        print(f"Input  {self.in_name}: {self.in_shape} {np.dtype(self.in_dtype).name}")
+        for n in self.out_names:
+            print(f"Output {n}: {tuple(self.buffers[n].shape)} {self.buffers[n].dtype.name}")
 
     @property
     def batch_size(self) -> int:
@@ -170,18 +182,17 @@ class TrtRunner:
     @property
     def bindings(self) -> list[int]:
         """GPU addresses in tensor index order, for the synchronous execute_v2 call."""
-        ptr = {self.in_name: self.d_in.data.ptr, self.out_name: self.d_out.data.ptr}
-        return [ptr[n] for n in self.io_names]
+        return [self.buffers[n].data.ptr for n in self.io_names]
 
     def execute(self) -> None:
         self.context.execute_async_v3(self.stream.ptr)
 
-    def infer(self, batch: np.ndarray) -> np.ndarray:
-        self.d_in.set(batch.astype(self.in_dtype, copy=False), stream=self.stream)
+    def infer(self, batch: np.ndarray) -> dict[str, np.ndarray]:
+        self.buffers[self.in_name].set(batch.astype(self.in_dtype, copy=False), stream=self.stream)
         self.execute()
-        out = self.d_out.get(stream=self.stream)
+        outs = {n: self.buffers[n].get(stream=self.stream) for n in self.out_names}
         self.stream.synchronize()
-        return out.astype(np.float32)
+        return {n: v.astype(np.float32) if np.issubdtype(v.dtype, np.floating) else v for n, v in outs.items()}
 
     def measure_latency(self, warmup: int = 50, iters: int = 500) -> np.ndarray:
         """GPU compute time only (no image loading, preprocessing or copies). Returns ms per batch for each run."""
@@ -197,27 +208,56 @@ class TrtRunner:
         return times
 
 
-def select_samples(root: Path, exclude_file: Path | None, max_images: int, seed: int):
-    exclude = None
-    if exclude_file:
-        exclude = {Path(line) for line in exclude_file.read_text(encoding="utf-8").splitlines() if line}
-    samples = load_labeled_images(root, exclude)
+def read_exclude(exclude_file: Path | None) -> set[Path] | None:
+    if not exclude_file:
+        return None
+    return {Path(line) for line in exclude_file.read_text(encoding="utf-8").splitlines() if line}
+
+
+def subsample(samples: list, max_images: int, seed: int) -> list:
     if max_images and len(samples) > max_images:
         rng = np.random.default_rng(seed)
         samples = [samples[i] for i in sorted(rng.choice(len(samples), max_images, replace=False))]
     return samples
 
 
+def select_samples(root: Path, exclude_file: Path | None, max_images: int, seed: int):
+    """Labeled dataset (one sub-folder per class) -> [(path, class index)]."""
+    return subsample(load_labeled_images(root, read_exclude(exclude_file)), max_images, seed)
+
+
+def select_unlabeled(root: Path, exclude_file: Path | None, max_images: int, seed: int):
+    """Any image folder (searched recursively), no labels -> [(path, -1)]."""
+    check_dir(root)
+    exclude = {p.resolve() for p in (read_exclude(exclude_file) or set())}
+    files = [f for f in list_images(root) if f.resolve() not in exclude]
+    if not files:
+        report_no_images(root)
+        raise SystemExit(1)
+    if exclude:
+        print(f"Excluded {len(exclude)} images used for calibration")
+    return subsample([(f, -1) for f in files], max_images, seed)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--onnx", type=Path, required=True)
-    parser.add_argument("--imagenet", type=Path, default=None,
-                        help="evaluation dataset folder (ImageNet val or ImageNetV2)")
+    data = parser.add_mutually_exclusive_group()
+    data.add_argument("--imagenet", type=Path, default=None,
+                      help="LABELED dataset: one sub-folder per class (ImageNet val, ImageNetV2, or your own "
+                           "classification data). Accuracy is computed.")
+    data.add_argument("--images", type=Path, default=None,
+                      help="UNLABELED image folder (searched recursively): no accuracy, but all model outputs "
+                           "are saved so that precisions can be compared with compare_outputs.py")
     parser.add_argument("--exclude", type=Path, default=None,
                         help="list of images to skip (calib.files.txt created by prep_calib.py)")
-    parser.add_argument("--model", default="resnet50", help="timm model name (for the preprocessing config)")
+    parser.add_argument("--model", default="resnet50", help="timm model name (for its preprocessing)")
+    parser.add_argument("--preprocess", type=Path, default=None,
+                        help="JSON file describing the preprocessing of your own model (replaces --model)")
+    parser.add_argument("--output", default=None,
+                        help="name of the output holding the class scores, for accuracy (default: first output)")
     parser.add_argument("--max_images", type=int, default=500,
-                        help="number of images to evaluate, sampled with a fixed seed so FP16 and INT8 "
+                        help="number of images to evaluate, sampled with a fixed seed so all precisions "
                              "see the same images; 0 = all")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--rebuild", action="store_true", help="ignore the cached engine and rebuild it")
@@ -230,10 +270,10 @@ def main() -> None:
     parser.add_argument("--inspect_all", action="store_true", help="like --inspect, plus a per-layer listing")
     parser.add_argument("--profile", action="store_true", help="measure the time of each layer, show the slowest")
     parser.add_argument("--no_eval", action="store_true",
-                        help="only inspect / measure latency, skip accuracy (no --imagenet needed)")
+                        help="only inspect / measure latency, no images needed")
     args = parser.parse_args()
-    if not args.no_eval and args.imagenet is None:
-        parser.error("--imagenet is required for accuracy evaluation; add --no_eval to only inspect the engine")
+    if not args.no_eval and args.imagenet is None and args.images is None:
+        parser.error("give --imagenet (labeled) or --images (unlabeled); add --no_eval to only inspect the engine")
 
     engine = build_or_load_engine(args.onnx, args.rebuild, tf32=not args.no_tf32)
     runner = TrtRunner(engine)
@@ -259,38 +299,55 @@ def main() -> None:
               f"P99 {np.percentile(gpu_ms, 99):.3f} ms (batch={bs})")
         return
 
-    transform = get_eval_transform(args.model)
-    samples = select_samples(args.imagenet, args.exclude, args.max_images, args.seed)
+    labeled = args.imagenet is not None
+    cls_out = args.output or runner.out_names[0]
+    if cls_out not in runner.out_names:
+        raise SystemExit(f"--output {cls_out!r} not found. Outputs: {runner.out_names}")
+
+    transform = get_transform(args.model, args.preprocess)
+    if labeled:
+        samples = select_samples(args.imagenet, args.exclude, args.max_images, args.seed)
+    else:
+        samples = select_unlabeled(args.images, args.exclude, args.max_images, args.seed)
     print(f"Evaluating {len(samples)} images...")
 
     top1 = top5 = 0
     prep_ms_per_image: list[float] = []   # one entry per batch
     infer_ms_per_batch: list[float] = []
-    all_logits = []
+    outputs: dict[str, list[np.ndarray]] = {n: [] for n in runner.out_names}
     t_start = time.perf_counter()
     for start in range(0, len(samples), bs):
         chunk = samples[start:start + bs]
 
         t0 = time.perf_counter()
-        x = np.stack([transform(Image.open(f).convert("RGB")).numpy() for f, _ in chunk])
+        x = np.stack([transform(Image.open(f)) for f, _ in chunk])
+        if x.shape[1:] != runner.in_shape[1:]:
+            raise SystemExit(f"Preprocessed images have shape {x.shape[1:]}, the model expects "
+                             f"{runner.in_shape[1:]}. Check --model / --preprocess.")
         if len(chunk) < bs:  # pad the last batch with zeros and keep only the valid results
             x = np.concatenate([x, np.zeros((bs - len(chunk), *x.shape[1:]), x.dtype)])
         t1 = time.perf_counter()
-        logits = runner.infer(x)[:len(chunk)]  # includes CPU->GPU copy, inference, GPU->CPU copy
+        outs = runner.infer(x)                # includes CPU->GPU copy, inference, GPU->CPU copy
         t2 = time.perf_counter()
         prep_ms_per_image.append((t1 - t0) * 1000 / len(chunk))
         infer_ms_per_batch.append((t2 - t1) * 1000)
 
-        all_logits.append(logits)
-        labels = np.array([label for _, label in chunk])
-        pred5 = np.argsort(-logits, axis=1)[:, :5]
-        top1 += int((pred5[:, 0] == labels).sum())
-        top5 += int((pred5 == labels[:, None]).any(axis=1).sum())
+        for n in runner.out_names:
+            outputs[n].append(outs[n][:len(chunk)])
+        if labeled:
+            logits = outs[cls_out][:len(chunk)]
+            if logits.ndim != 2:
+                raise SystemExit(f"Output {cls_out!r} has shape {logits.shape}, not (batch, classes). "
+                                 "Choose the class-score output with --output, or use --images (no accuracy).")
+            labels = np.array([label for _, label in chunk])
+            pred5 = np.argsort(-logits, axis=1)[:, :5]
+            top1 += int((pred5[:, 0] == labels).sum())
+            top5 += int((pred5 == labels[:, None]).any(axis=1).sum())
     total_s = time.perf_counter() - t_start
 
     n = len(samples)
     gpu_mean = gpu_ms.mean()
-    acc1, acc5 = top1 / n * 100, top5 / n * 100
+    acc1, acc5 = (top1 / n * 100, top5 / n * 100) if labeled else (float("nan"), float("nan"))
 
     # The first batch is slower (first image decode, first host<->GPU copies, memory allocation,
     # GPU clocks ramping up ...). Exclude it from the averages, but show it separately.
@@ -302,8 +359,11 @@ def main() -> None:
     print(f"Model: {args.onnx.name} (batch={bs})")
     print(f"Images evaluated: {n}")
     print("-" * 60)
-    print(f"Top-1 accuracy: {acc1:.2f}%")
-    print(f"Top-5 accuracy: {acc5:.2f}%")
+    if labeled:
+        print(f"Top-1 accuracy: {acc1:.2f}%   (output {cls_out!r})")
+        print(f"Top-5 accuracy: {acc5:.2f}%")
+    else:
+        print("Accuracy: not evaluated (unlabeled images). Compare outputs with compare_outputs.py.")
     print("-" * 60)
     print(f"GPU latency (compute only, {len(gpu_ms)} runs after 50 warm-up runs)")
     print(f"  mean   {gpu_mean:.3f} ms / batch = {gpu_mean / bs:.3f} ms / image")
@@ -327,15 +387,17 @@ def main() -> None:
                 f"{infer_steady.mean():.3f},{prep_steady.mean():.2f}\n")
     print(f"Results appended to {args.results}")
 
-    # Save the output for every image, so compare_preds.py can compare two models image by image
+    # Save every output for every image: compare_preds.py (classification) and
+    # compare_outputs.py (any model) compare two precisions image by image.
     preds_path = args.onnx.with_suffix(".preds.npz")
-    np.savez_compressed(
-        preds_path,
-        logits=np.concatenate(all_logits).astype(np.float32),
-        labels=np.array([label for _, label in samples]),
-        files=np.array([f"{f.parent.name}/{f.name}" for f, _ in samples]),
-    )
-    print(f"Per-image predictions saved to {preds_path}")
+    arrays = {f"out_{i}": np.concatenate(outputs[name]) for i, name in enumerate(runner.out_names)}
+    arrays["output_names"] = np.array(runner.out_names)
+    arrays["files"] = np.array([f"{f.parent.name}/{f.name}" for f, _ in samples])
+    if labeled:
+        arrays["logits"] = np.concatenate(outputs[cls_out]).astype(np.float32)
+        arrays["labels"] = np.array([label for _, label in samples])
+    np.savez_compressed(preds_path, **arrays)
+    print(f"Per-image outputs saved to {preds_path}")
 
 
 if __name__ == "__main__":

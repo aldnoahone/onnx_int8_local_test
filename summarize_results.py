@@ -10,6 +10,7 @@ Usage:
 
 import argparse
 import csv
+import math
 from pathlib import Path
 
 PRECISIONS = ["fp32-noTF32", "fp32", "fp16", "bf16", "int8", "fp8", "int4"]
@@ -59,11 +60,14 @@ def main() -> None:
               f"{'ms/batch':>10}{'ms/image':>10}{'P99 ms':>9}{'images/s':>10}{'speed-up':>10}")
         for prec in sorted(rows, key=lambda p: PRECISIONS.index(p) if p in PRECISIONS else 99):
             r = rows[prec]
-            top1, top5 = float(r["top1"]), float(r["top5"])
+            top1, top5 = float(r["top1"]), float(r["top5"])   # nan when evaluated without labels
             ms = float(r["gpu_ms_mean"])
-            d_top1 = f"{top1 - float(ref['top1']):+.2f}" if ref else "-"
+            has_acc = ref is not None and not math.isnan(top1) and not math.isnan(float(ref["top1"]))
+            d_top1 = f"{top1 - float(ref['top1']):+.2f}" if has_acc else "-"
             speedup = f"{float(ref['gpu_ms_mean']) / ms:.2f}x" if ref else "-"
-            print(f"  {prec:<12}{top1:>7.2f}%{top5:>7.2f}%{d_top1:>9}"
+            acc1 = "-" if math.isnan(top1) else f"{top1:.2f}%"
+            acc5 = "-" if math.isnan(top5) else f"{top5:.2f}%"
+            print(f"  {prec:<12}{acc1:>8}{acc5:>8}{d_top1:>9}"
                   f"{ms:>10.3f}{ms / bs:>10.4f}{float(r['gpu_ms_p99']):>9.3f}{bs / ms * 1000:>10.0f}{speedup:>10}")
         print()
     print("Latency = GPU compute only (see evaluate.py). d top-1 and speed-up are relative to the reference.")

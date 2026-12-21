@@ -41,6 +41,8 @@ def main() -> None:
     args = parser.parse_args()
 
     A, B = np.load(args.a), np.load(args.b)
+    if "labels" not in A or "labels" not in B:
+        raise SystemExit("No labels in these files (evaluated with --images). Use compare_outputs.py instead.")
     if not np.array_equal(A["files"], B["files"]):
         raise SystemExit("The two files were evaluated on different images. Re-run evaluate.py with the same "
                          "--imagenet, --exclude, --max_images and --seed.")
