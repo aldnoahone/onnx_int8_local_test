@@ -148,7 +148,9 @@ usually noticeably lower than on the official ImageNet val set. For quantization
 - **Strongly typed engines**: TensorRT runs exactly the precisions in the ONNX file, so the FP16 baseline uses `.fp16.onnx`.
 - **TensorRT EP is not used for calibration by default** (`--eps cuda:0 cpu`), so calibration does not depend on TensorRT libraries.
 - **Use at least 500 calibration images**, preprocessed exactly like the evaluation images (both use `common.py`).
-- **Cached engines (`.engine`) are tied to the GPU model and TensorRT version**; rebuild with `--rebuild` after changing either.
+- **Cached engines (`.engine`) are reused only when the ONNX file, TensorRT version and GPU are unchanged.**
+  These are recorded in `<model>.engine.json`; if any of them changes (e.g. after re-quantizing),
+  the engine is rebuilt automatically. `--rebuild` forces a rebuild.
 - **TensorRT major version**: pinned to `10.*` in `pyproject.toml`. On Windows, if
   `uv run --with pefile python check_trt_deps.py` reports `nvinfer_11.dll`, change it to `11.*`.
 - The quantized `.int8.onnx` can also be run from C# with ONNX Runtime + the TensorRT EP.

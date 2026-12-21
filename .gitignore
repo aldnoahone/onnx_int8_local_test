@@ -10,6 +10,7 @@ models/
 *.npy
 *.npz
 *.engine
+*.engine.json
 *.layers.json
 *.files.txt
 results.csv

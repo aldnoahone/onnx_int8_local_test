@@ -25,6 +25,8 @@ Every evaluation saves per-image predictions to <onnx>.preds.npz; compare two mo
 """
 
 import argparse
+import hashlib
+import json
 import time
 from pathlib import Path
 
@@ -63,14 +65,43 @@ class FilteringLogger(trt.ILogger):
 LOGGER = FilteringLogger()
 
 
+def engine_fingerprint(onnx_path: Path) -> dict:
+    """What a cached engine depends on: the exact ONNX file, the TensorRT version and the GPU.
+    If any of them changes, the cached engine must not be reused."""
+    h = hashlib.sha256()
+    with onnx_path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    gpu = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)["name"]
+    if isinstance(gpu, bytes):
+        gpu = gpu.decode()
+    return {"onnx_sha256": h.hexdigest(), "tensorrt": trt.__version__, "gpu": gpu}
+
+
 def build_or_load_engine(onnx_path: Path, rebuild: bool) -> trt.ICudaEngine:
-    """Build a strongly typed TensorRT engine and cache it as <onnx>.engine."""
+    """Build a strongly typed TensorRT engine and cache it as <onnx>.engine.
+
+    The cache is reused only if the ONNX file, the TensorRT version and the GPU are unchanged
+    (recorded in <onnx>.engine.json). Otherwise the engine is rebuilt automatically.
+    """
     engine_path = onnx_path.with_suffix(".engine")
+    meta_path = onnx_path.with_suffix(".engine.json")
     runtime = trt.Runtime(LOGGER)
+    fingerprint = engine_fingerprint(onnx_path)
 
     if engine_path.exists() and not rebuild:
-        print(f"Loading cached engine: {engine_path}")
-        return runtime.deserialize_cuda_engine(engine_path.read_bytes())
+        cached = json.loads(meta_path.read_text()) if meta_path.exists() else None
+        if cached == fingerprint:
+            engine = runtime.deserialize_cuda_engine(engine_path.read_bytes())
+            if engine is not None:
+                print(f"Loading cached engine: {engine_path}")
+                return engine
+            print("The cached engine could not be loaded - rebuilding.")
+        elif cached is None:
+            print("The cached engine has no fingerprint (built by an older script) - rebuilding.")
+        else:
+            changed = [k for k in fingerprint if cached.get(k) != fingerprint[k]]
+            print(f"The cached engine is out of date ({', '.join(changed)} changed) - rebuilding.")
 
     print(f"Building TensorRT engine (this can take a few minutes): {onnx_path}")
     builder = trt.Builder(LOGGER)
@@ -91,6 +122,7 @@ def build_or_load_engine(onnx_path: Path, rebuild: bool) -> trt.ICudaEngine:
     if serialized is None:
         raise RuntimeError("Engine build failed - see the TensorRT messages above")
     engine_path.write_bytes(bytes(serialized))
+    meta_path.write_text(json.dumps(fingerprint, indent=2))
     print(f"Build finished in {time.perf_counter() - t0:.0f} s, cached as {engine_path}")
     if LOGGER.suppressed:
         print(f"(Hid {LOGGER.suppressed} messages about converting Q/DQ scales from FP16 to FP32. "
