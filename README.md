@@ -112,6 +112,16 @@ Everything after the export works on any ONNX file. For your own model you provi
    `opencv_linear`, `opencv_cubic`, `opencv_nearest`, `opencv_lanczos`. Use the same library as in
    training: PIL and OpenCV give different results even for similar names (PIL antialiases when
    shrinking, OpenCV INTER_LINEAR does not). If training used `cv2.imread`, the image was BGR: set `"color": "BGR"`.
+
+   The JSON always applies the steps in this order: decode -> grayscale (if `L`) -> resize/crop (on 8-bit
+   pixels) -> RGB->BGR (if `BGR`) -> `x * scale` -> `(x - mean) / std` -> layout. `mean`/`std` are in the
+   final channel order and in the units after `scale`. **Verify it against your training code**: save one
+   preprocessed image from training with `np.save("ref.npy", x)`, then
+   ```bash
+   uv run python check_preprocess.py --preprocess my_pre.json --image same_image.png --reference ref.npy
+   ```
+   It reports MATCH / ALMOST / MISMATCH and, for a mismatch, tests RGB/BGR order, layout and
+   scale/mean/std, and prints the corrected `mean`/`std` when only those differ.
 3. **Images.** Calibration: any folder with representative images (searched recursively).
    Evaluation, three modes:
    - **Classification with labels** (`--imagenet DIR`): one sub-folder per class. Classes are numbered by
