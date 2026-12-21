@@ -8,21 +8,25 @@
 #
 #   preprocess.json  preprocessing used in training (see preprocess_example.json)
 #   calib_dir        images for calibration (any folder, searched recursively)
-#   eval_dir         images for evaluation. Two modes:
-#                      LABELED=1 (default): one sub-folder per class, in training order -> accuracy
-#                      LABELED=0          : any folder, no accuracy; outputs are compared with FP32
+#   eval_dir         images for evaluation. MODE selects how they are used:
+#                      MODE=class (default): one sub-folder per class, in training order -> top-1 / top-5
+#                      MODE=okng           : eval_dir/ok/... and eval_dir/ng/... -> OK/NG accuracy at
+#                                            THRESHOLD, escapes, overkill, AUROC (score-based models)
+#                      MODE=unlabeled      : any folder, no accuracy; outputs are compared with FP32
 #                    calib_dir and eval_dir may be the same folder: calibration images are excluded
 #                    from evaluation automatically.
 #
 # Examples:
 #   ./run_pipeline_onnx.sh my_classifier.onnx 8 my_preprocess.json ~/data/train ~/data/val
-#   LABELED=0 ./run_pipeline_onnx.sh supersimplenet.onnx 1 ssn_preprocess.json ~/data/good ~/data/test
-#   LABELED=0 THRESHOLD=0.5 ./run_pipeline_onnx.sh supersimplenet.onnx 1 ssn_preprocess.json ~/data/good ~/data/test
+#   MODE=okng THRESHOLD=0.5 ./run_pipeline_onnx.sh supersimplenet.onnx 1 ssn_preprocess.json ~/data/okng ~/data/okng
+#   MODE=unlabeled ./run_pipeline_onnx.sh my_detector.onnx 1 det_preprocess.json ~/data/calib ~/data/test
 #
 # Environment variables:
-#   LABELED=0     evaluation images have no labels (detection, segmentation, anomaly detection ...)
-#   OUTPUT=name   for LABELED=1: name of the output holding the class scores (default: first output)
-#   THRESHOLD=x   for outputs with one value per image (e.g. an anomaly score): count OK/NG flips at x
+#   MODE=...      class (default) | okng | unlabeled, see above
+#   OUTPUT=name   class: output with the class scores; okng: output with the score (default: chosen automatically)
+#   THRESHOLD=x   okng: decision threshold (score >= x -> NG); also counts decision flips between precisions
+#   LOWER_IS_NG=1 okng: a lower score means NG
+#   OK_NAME / NG_NAME  okng: folder names if not ok / ng
 #   FP8=1         also quantize to FP8 (compute capability >= 8.9)
 #   NO_TF32=1     evaluate the FP32 model in true FP32 instead of TF32
 #   INSPECT=1     engine inspector and per-layer timing for each model
@@ -61,13 +65,17 @@ if [[ "${FP8:-0}" == "1" ]]; then
 fi
 
 echo "=== [4/6] Evaluation (${EVAL} images): ${VARIANTS}"
+MODE=${MODE:-class}
 EXTRA=(--preprocess "$PRE" --exclude "calib_${TAG}.files.txt" --max_images "$EVAL")
-if [[ "${LABELED:-1}" == "1" ]]; then
-    EXTRA+=(--imagenet "$EVAL_DIR")
-    [[ -n "${OUTPUT:-}" ]] && EXTRA+=(--output "$OUTPUT")
-else
-    EXTRA+=(--images "$EVAL_DIR")
-fi
+case "$MODE" in
+    class)     EXTRA+=(--imagenet "$EVAL_DIR") ;;
+    okng)      EXTRA+=(--okng "$EVAL_DIR" --ok_name "${OK_NAME:-ok}" --ng_name "${NG_NAME:-ng}")
+               [[ -n "${THRESHOLD:-}" ]] && EXTRA+=(--threshold "$THRESHOLD")
+               [[ "${LOWER_IS_NG:-0}" == "1" ]] && EXTRA+=(--lower_is_ng) ;;
+    unlabeled) EXTRA+=(--images "$EVAL_DIR") ;;
+    *)         echo "MODE must be class, okng or unlabeled"; exit 1 ;;
+esac
+[[ -n "${OUTPUT:-}" ]] && EXTRA+=(--output "$OUTPUT")
 [[ "${INSPECT:-0}" == "1" ]] && EXTRA+=(--inspect --profile)
 for v in $VARIANTS; do
     V_EXTRA=("${EXTRA[@]}")
@@ -81,7 +89,7 @@ CMP=(--worst 3)
 for v in $VARIANTS; do
     [[ "$v" == "fp32" ]] && continue
     uv run python compare_outputs.py "$(preds_of fp32)" "$(preds_of "$v")" "${CMP[@]}"
-    if [[ "${LABELED:-1}" == "1" ]]; then
+    if [[ "$MODE" == "class" ]]; then
         uv run python compare_preds.py "$(preds_of fp32)" "$(preds_of "$v")" --show 0
     fi
 done

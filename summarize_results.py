@@ -2,9 +2,14 @@
 Summarize results.csv: one table per model / batch size, one row per precision
 (latest run of each), with accuracy change and speed-up relative to a reference precision.
 
+The accuracy columns depend on how the model was evaluated:
+  classification (--imagenet): top-1, top-5
+  OK/NG          (--okng):     accuracy at the threshold, AUROC
+  unlabeled      (--images):   latency only
+
 Usage:
     uv run python summarize_results.py                          # all models in results.csv
-    uv run python summarize_results.py --filter resnet50_bs32   # only names containing this text
+    uv run python summarize_results.py --filter resnet50_bs32.  # only names containing this text
     uv run python summarize_results.py --reference fp16         # compare against FP16 instead of FP32
 """
 
@@ -24,6 +29,13 @@ def split_name(name: str) -> tuple[str, str]:
     if base and last in PRECISIONS:
         return base, last
     return name, "fp32-noTF32" if no_tf32 else "fp32"
+
+
+def num(row: dict, key: str) -> float:
+    try:
+        return float(row.get(key) or "nan")
+    except ValueError:
+        return float("nan")
 
 
 def main() -> None:
@@ -51,27 +63,43 @@ def main() -> None:
         ref = rows.get(args.reference)
         if ref is None and args.reference == "fp32":       # FP32 evaluated with --no_tf32
             ref = rows.get("fp32-noTF32")
-        bs = int(next(iter(rows.values()))["batch"])
-        print("=" * 92)
-        print(f"{base}   (batch {bs}, {next(iter(rows.values()))['images']} images"
+        first = next(iter(rows.values()))
+        bs = int(first["batch"])
+
+        # which accuracy columns does this model have?
+        if any(not math.isnan(num(r, "top1")) for r in rows.values()):
+            cols = [("top-1", "top1", "%"), ("top-5", "top5", "%")]
+        elif any(not math.isnan(num(r, "auroc")) for r in rows.values()):
+            cols = [("OK/NG acc", "okng_acc", "%"), ("AUROC", "auroc", "")]
+        else:
+            cols = []
+
+        print("=" * 100)
+        print(f"{base}   (batch {bs}, {first['images']} images"
               + (f", reference = {args.reference})" if ref else f", no {args.reference} result to compare with)"))
-        print("=" * 92)
-        print(f"  {'precision':<12}{'top-1':>8}{'top-5':>8}{'d top-1':>9}"
-              f"{'ms/batch':>10}{'ms/image':>10}{'P99 ms':>9}{'images/s':>10}{'speed-up':>10}")
+        print("=" * 100)
+        head = f"  {'precision':<12}"
+        for title, _, _ in cols:
+            head += f"{title:>10}{'diff':>9}"
+        head += f"{'ms/batch':>10}{'ms/image':>10}{'P99 ms':>9}{'images/s':>10}{'speed-up':>10}"
+        print(head)
         for prec in sorted(rows, key=lambda p: PRECISIONS.index(p) if p in PRECISIONS else 99):
             r = rows[prec]
-            top1, top5 = float(r["top1"]), float(r["top5"])   # nan when evaluated without labels
-            ms = float(r["gpu_ms_mean"])
-            has_acc = ref is not None and not math.isnan(top1) and not math.isnan(float(ref["top1"]))
-            d_top1 = f"{top1 - float(ref['top1']):+.2f}" if has_acc else "-"
-            speedup = f"{float(ref['gpu_ms_mean']) / ms:.2f}x" if ref else "-"
-            acc1 = "-" if math.isnan(top1) else f"{top1:.2f}%"
-            acc5 = "-" if math.isnan(top5) else f"{top5:.2f}%"
-            print(f"  {prec:<12}{acc1:>8}{acc5:>8}{d_top1:>9}"
-                  f"{ms:>10.3f}{ms / bs:>10.4f}{float(r['gpu_ms_p99']):>9.3f}{bs / ms * 1000:>10.0f}{speedup:>10}")
+            line = f"  {prec:<12}"
+            for _, key, unit in cols:
+                v, rv = num(r, key), num(ref, key) if ref else float("nan")
+                shown = "-" if math.isnan(v) else (f"{v:.2f}%" if unit == "%" else f"{v:.4f}")
+                diff = "-" if math.isnan(v) or math.isnan(rv) else (
+                    f"{v - rv:+.2f}" if unit == "%" else f"{v - rv:+.4f}")
+                line += f"{shown:>10}{diff:>9}"
+            ms = num(r, "gpu_ms_mean")
+            speedup = f"{num(ref, 'gpu_ms_mean') / ms:.2f}x" if ref else "-"
+            line += f"{ms:>10.3f}{ms / bs:>10.4f}{num(r, 'gpu_ms_p99'):>9.3f}{bs / ms * 1000:>10.0f}{speedup:>10}"
+            print(line)
         print()
-    print("Latency = GPU compute only (see evaluate.py). d top-1 and speed-up are relative to the reference.")
-    print("With a few hundred images, accuracy differences below ~0.5% are usually noise - use compare_preds.py.")
+    print("Latency = GPU compute only (see evaluate.py). diff and speed-up are relative to the reference.")
+    print("With a few hundred images, small accuracy differences are often noise - check the image-by-image")
+    print("comparison (compare_preds.py / compare_outputs.py) before drawing conclusions.")
 
 
 if __name__ == "__main__":

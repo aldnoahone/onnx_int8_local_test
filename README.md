@@ -23,6 +23,7 @@ The default model is timm's `resnet50`. For other timm classification models
 | `evaluate.py` | Build a strongly typed TensorRT engine; top-1/top-5 accuracy and latency | `evaluate.py` |
 | `trt_tools.py` | Engine inspector (per-layer precision) and per-layer timing, used by `evaluate.py` | — |
 | `inspect_onnx.py` | ONNX structure: operator counts, which layers are quantized, Q/DQ scale types | — |
+| `okng_metrics.py` | OK/NG metrics: accuracy at a threshold, escapes, overkill, AUROC, suggested thresholds | — |
 | `compare_preds.py` | Classification: compare two models image by image; is the accuracy difference significant? | — |
 | `compare_outputs.py` | Any model: how far do the raw outputs (maps, scores, boxes ...) drift between two precisions? | — |
 | `summarize_results.py` | Table of FP32 / FP16 / INT8 / FP8 results from `results.csv`, with speed-up and accuracy change | — |
@@ -104,10 +105,17 @@ Everything after the export works on any ONNX file. For your own model you provi
 2. **The preprocessing**, in a JSON file (copy `preprocess_example.json`): input size, resize mode,
    RGB/BGR/grayscale, scale, mean, std. It **must match the preprocessing used in training**.
 3. **Images.** Calibration: any folder with representative images (searched recursively).
-   Evaluation, two modes:
+   Evaluation, three modes:
    - **Classification with labels** (`--imagenet DIR`): one sub-folder per class. Classes are numbered by
      sorted folder name, the same rule as `torchvision.datasets.ImageFolder`, so this matches training if
      you trained with ImageFolder. `--output NAME` selects the class-score output if there are several.
+   - **OK/NG inspection** (`--okng DIR`): `DIR/ok/...` and `DIR/ng/...` (names case-insensitive, change them
+     with `--ok_name` / `--ng_name`; sub-folders such as one per defect type are fine). The model's score
+     (`--output`, default: the output with one value per image; for an anomaly map `--score_reduce max`)
+     is compared with `--threshold` (score >= threshold -> NG; `--lower_is_ng` for the opposite). Reports
+     accuracy, NG detection rate, escapes (NG judged OK), overkill (OK judged NG), a confusion matrix,
+     the threshold-independent AUROC, and suggested thresholds (best balanced accuracy, zero escapes).
+     Sampling with `--max_images` keeps the OK/NG ratio.
    - **Any other model** (`--images DIR`): detection, segmentation, anomaly detection ... No accuracy is
      computed, but all outputs are saved, and `compare_outputs.py` shows how far FP16 / INT8 drift from FP32.
      For one value per image (e.g. an anomaly score), `--threshold` counts how many OK/NG decisions flip.
@@ -117,13 +125,14 @@ Everything after the export works on any ONNX file. For your own model you provi
 uv run python prepare_onnx.py --onnx my_model.onnx --out models/my_model_bs1.onnx --batch_size 1 --fp16
 uv run python prep_calib.py --preprocess my_pre.json --images ~/data/calib --size 512 --out calib_my.npy
 uv run python quantize.py --onnx models/my_model_bs1.onnx --calib calib_my.npy --out models/my_model_bs1.int8.onnx
-uv run python evaluate.py --onnx models/my_model_bs1.onnx      --preprocess my_pre.json --images ~/data/test
-uv run python evaluate.py --onnx models/my_model_bs1.int8.onnx --preprocess my_pre.json --images ~/data/test
+uv run python evaluate.py --onnx models/my_model_bs1.onnx      --preprocess my_pre.json --okng ~/data/okng --threshold 0.5 --exclude calib_my.files.txt
+uv run python evaluate.py --onnx models/my_model_bs1.int8.onnx --preprocess my_pre.json --okng ~/data/okng --threshold 0.5 --exclude calib_my.files.txt
 uv run python compare_outputs.py models/my_model_bs1.preds.npz models/my_model_bs1.int8.preds.npz --threshold 0.5
 
 # or all at once (FP32, FP16, INT8 + comparison + summary table)
 ./run_pipeline_onnx.sh my_classifier.onnx 8 my_pre.json ~/data/train ~/data/val
-LABELED=0 THRESHOLD=0.5 ./run_pipeline_onnx.sh supersimplenet.onnx 1 ssn_pre.json ~/data/good ~/data/test
+MODE=okng THRESHOLD=0.5 ./run_pipeline_onnx.sh supersimplenet.onnx 1 ssn_pre.json ~/data/okng ~/data/okng
+MODE=unlabeled ./run_pipeline_onnx.sh my_detector.onnx 1 det_pre.json ~/data/calib ~/data/test
 ```
 
 Note for anomaly detection and other score-based models: a small change in the score can flip an OK/NG

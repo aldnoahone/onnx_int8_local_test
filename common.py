@@ -144,6 +144,32 @@ def list_images(folder: Path) -> list[Path]:
     return sorted(p for p in folder.rglob("*") if is_image(p))
 
 
+def load_okng_images(root: Path, ok_name: str = "ok", ng_name: str = "ng",
+                     exclude: set[Path] | None = None) -> list[tuple[Path, int]]:
+    """Read an OK/NG dataset: root/<ok_name>/... and root/<ng_name>/... (folder names are matched
+    case-insensitively; images are searched recursively, so sub-folders per defect type are fine).
+    Returns (image path, label) with label 0 = OK, 1 = NG."""
+    check_dir(root)
+    subdirs = {d.name.lower(): d for d in root.iterdir() if d.is_dir()}
+    found = {}
+    for label, name in ((0, ok_name), (1, ng_name)):
+        d = subdirs.get(name.lower())
+        if d is None:
+            raise SystemExit(f"No '{name}' folder in {root}. Found: {sorted(subdirs) or 'no sub-folders'}. "
+                             "Use --ok_name / --ng_name if your folders are named differently.")
+        found[label] = d
+    exclude = {p.resolve() for p in (exclude or set())}
+    samples = [(f, label) for label, d in found.items() for f in list_images(d) if f.resolve() not in exclude]
+    n_ok = sum(1 for _, l in samples if l == 0)
+    print(f"OK/NG dataset: {n_ok} OK images ({found[0].name}/), {len(samples) - n_ok} NG images ({found[1].name}/)")
+    if exclude:
+        print(f"Excluded {len(exclude)} images used for calibration")
+    if not samples:
+        report_no_images(root)
+        raise SystemExit(1)
+    return samples
+
+
 def load_labeled_images(root: Path, exclude: set[Path] | None = None) -> list[tuple[Path, int]]:
     """Read a dataset with one sub-folder per class. Returns a list of (image path, class index).
 
