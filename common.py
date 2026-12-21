@@ -29,7 +29,27 @@ def get_eval_transform(model_name: str):
     return create_transform(**get_data_config(model_name), is_training=False)
 
 
-_INTERPOLATION = {"nearest": Image.NEAREST, "bilinear": Image.BILINEAR, "bicubic": Image.BICUBIC}
+# Resize methods. PIL and OpenCV give DIFFERENT results for methods with similar names
+# (e.g. PIL "bilinear" antialiases when shrinking, OpenCV INTER_LINEAR does not), so use the
+# library that was used in training.
+_PIL_INTERPOLATION = {"nearest": Image.NEAREST, "bilinear": Image.BILINEAR, "bicubic": Image.BICUBIC,
+                      "box": Image.BOX, "lanczos": Image.LANCZOS}
+_CV2_INTERPOLATION = {"area": "INTER_AREA", "opencv_linear": "INTER_LINEAR", "opencv_cubic": "INTER_CUBIC",
+                      "opencv_nearest": "INTER_NEAREST", "opencv_lanczos": "INTER_LANCZOS4"}
+
+
+def _make_resizer(name: str):
+    """Return resize(array HxWxC uint8, (width, height)) -> array, for PIL or OpenCV methods."""
+    if name in _PIL_INTERPOLATION:
+        flt = _PIL_INTERPOLATION[name]
+        return lambda arr, size: np.asarray(Image.fromarray(arr.squeeze(-1) if arr.shape[-1] == 1 else arr)
+                                            .resize(size, flt))
+    if name in _CV2_INTERPOLATION:
+        import cv2   # only needed for OpenCV resize methods
+        flag = getattr(cv2, _CV2_INTERPOLATION[name])
+        return lambda arr, size: cv2.resize(arr, size, interpolation=flag)
+    raise ValueError(f"Unknown interpolation {name!r}. PIL: {sorted(_PIL_INTERPOLATION)}; "
+                     f"OpenCV: {sorted(_CV2_INTERPOLATION)}")
 
 
 def make_custom_transform(cfg: dict):
@@ -40,7 +60,10 @@ def make_custom_transform(cfg: dict):
       resize         "direct" (resize to height x width, aspect ratio not kept) or
                      "shorter_side_center_crop" (resize the shorter side to size / crop_pct, then center crop)
       crop_pct       for "shorter_side_center_crop", default 0.875
-      interpolation  "bilinear" (default), "bicubic" or "nearest"
+      interpolation  PIL (Pillow, torchvision): "bilinear" (default), "bicubic", "nearest", "box", "lanczos"
+                     OpenCV (cv2.resize):      "area" (INTER_AREA), "opencv_linear", "opencv_cubic",
+                                               "opencv_nearest", "opencv_lanczos"
+                     Same-named PIL and OpenCV methods give different results - match your training code.
       color          "RGB" (default), "BGR" (e.g. models trained with OpenCV) or "L" (grayscale, 1 channel)
       scale          multiply pixel values (0-255) by this first; default 1/255 -> range 0..1
       mean, std      per channel, applied after scaling: (x - mean) / std; default 0 and 1
@@ -49,7 +72,7 @@ def make_custom_transform(cfg: dict):
     h, w = cfg["input_size"]
     mode = cfg.get("resize", "direct")
     crop_pct = cfg.get("crop_pct", 0.875)
-    interp = _INTERPOLATION[cfg.get("interpolation", "bilinear")]
+    resize = _make_resizer(cfg.get("interpolation", "bilinear"))
     color = cfg.get("color", "RGB")
     scale = float(cfg.get("scale", 1 / 255))
     mean = np.array(cfg.get("mean", [0.0]), dtype=np.float32)
@@ -60,17 +83,20 @@ def make_custom_transform(cfg: dict):
 
     def transform(img: Image.Image) -> np.ndarray:
         img = img.convert("L" if color == "L" else "RGB")
+        a = np.asarray(img, dtype=np.uint8)
+        if a.ndim == 2:
+            a = a[:, :, None]
         if mode == "direct":
-            img = img.resize((w, h), interp)
+            a = resize(a, (w, h))
         else:
             target = round(min(h, w) / crop_pct)
-            iw, ih = img.size
+            ih, iw = a.shape[:2]
             r = target / min(iw, ih)
-            img = img.resize((max(w, round(iw * r)), max(h, round(ih * r))), interp)
-            iw, ih = img.size
+            a = resize(a, (max(w, round(iw * r)), max(h, round(ih * r))))
+            ih, iw = a.shape[:2]
             left, top = (iw - w) // 2, (ih - h) // 2
-            img = img.crop((left, top, left + w, top + h))
-        x = np.asarray(img, dtype=np.float32)
+            a = a[top:top + h, left:left + w]
+        x = a.astype(np.float32)
         if x.ndim == 2:
             x = x[:, :, None]
         if color == "BGR":

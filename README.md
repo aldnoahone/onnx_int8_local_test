@@ -107,6 +107,11 @@ Everything after the export works on any ONNX file. For your own model you provi
    dimensions) and creates the FP16 baseline. Only models with one input are supported.
 2. **The preprocessing**, in a JSON file (copy `preprocess_example.json`): input size, resize mode,
    RGB/BGR/grayscale, scale, mean, std. It **must match the preprocessing used in training**.
+   `interpolation`: PIL methods `bilinear` (default), `bicubic`, `nearest`, `box`, `lanczos`
+   (as used by torchvision/Pillow), or OpenCV `cv2.resize` methods `area` (INTER_AREA),
+   `opencv_linear`, `opencv_cubic`, `opencv_nearest`, `opencv_lanczos`. Use the same library as in
+   training: PIL and OpenCV give different results even for similar names (PIL antialiases when
+   shrinking, OpenCV INTER_LINEAR does not). If training used `cv2.imread`, the image was BGR: set `"color": "BGR"`.
 3. **Images.** Calibration: any folder with representative images (searched recursively).
    Evaluation, three modes:
    - **Classification with labels** (`--imagenet DIR`): one sub-folder per class. Classes are numbered by

@@ -15,6 +15,7 @@ dependencies = [
     "onnxscript",                         # required by torch.onnx.export(dynamo=True)
     "onnxconverter-common",               # creates the FP16 baseline model
     "pillow",
+    "opencv-python-headless",   # cv2.resize for "area" and other OpenCV interpolation
     "numpy",
 ]
 

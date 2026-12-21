@@ -3,6 +3,7 @@
   "input_size": [256, 256],
   "resize": "direct",
   "interpolation": "bilinear",
+  "_interpolation_options": "PIL: bilinear, bicubic, nearest, box, lanczos | OpenCV cv2.resize: area, opencv_linear, opencv_cubic, opencv_nearest, opencv_lanczos",
   "color": "RGB",
   "scale": 0.00392156862745098,
   "mean": [0.485, 0.456, 0.406],
