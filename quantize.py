@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import onnx
 import onnxruntime as ort
 
 
@@ -45,6 +46,19 @@ def main() -> None:
 
     calib = np.load(args.calib)
     print(f"Calibration data: shape={calib.shape}, dtype={calib.dtype}")
+
+    # ModelOpt splits the calibration data into (number of images / model batch size) chunks.
+    # The number of images must therefore be a multiple of the model's fixed batch size.
+    dim0 = onnx.load(str(args.onnx), load_external_data=False).graph.input[0].type.tensor_type.shape.dim[0]
+    model_bs = dim0.dim_value if dim0.HasField("dim_value") else 1
+    if model_bs > len(calib):
+        raise SystemExit(f"The model batch size ({model_bs}) is larger than the number of calibration "
+                         f"images ({len(calib)}). Create more calibration images with prep_calib.py --size.")
+    if len(calib) % model_bs:
+        keep = len(calib) // model_bs * model_bs
+        print(f"Model batch size is {model_bs}: using the first {keep} of {len(calib)} calibration images "
+              f"(must be a multiple of the batch size)")
+        calib = calib[:keep]
     print(f"Available execution providers: {ort.get_available_providers()}")
 
     t0 = time.perf_counter()

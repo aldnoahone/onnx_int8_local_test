@@ -21,6 +21,7 @@ The default model is timm's `resnet50`. For other timm classification models
 | `trt_tools.py` | Engine inspector (per-layer precision) and per-layer timing, used by `evaluate.py` | — |
 | `inspect_onnx.py` | ONNX structure: operator counts, which layers are quantized, Q/DQ scale types | — |
 | `compare_preds.py` | Compare two models image by image; is the accuracy difference significant? | — |
+| `run_pipeline.sh` | Linux / WSL: run all steps for one model and batch size, optionally FP8 | — |
 | `check_trt_deps.py` | Windows only: which TensorRT major version ONNX Runtime's TensorRT EP needs | — |
 
 ## Requirements
@@ -62,6 +63,28 @@ If pretrained weights cannot be downloaded:
 
 - `export_onnx.py --no_pretrained`: run the pipeline with random weights (accuracy is meaningless)
 - `export_onnx.py --checkpoint path/to/weights.pth`: load local weights (state_dict)
+
+## One-command pipeline (Linux / WSL)
+
+```bash
+./run_pipeline.sh <timm_model> <batch_size> <dataset_dir> [calib_images=512] [eval_images=500]
+
+./run_pipeline.sh resnet50 1  ~/datasets/imagenetv2
+./run_pipeline.sh resnet50 32 ~/datasets/imagenetv2
+./run_pipeline.sh vit_base_patch16_224 32 ~/datasets/imagenetv2
+FP8=1 INSPECT=1 ./run_pipeline.sh vit_large_patch16_224 32 ~/datasets/imagenetv2
+```
+
+- `FP8=1` also quantizes to FP8 and evaluates it (compute capability >= 8.9, e.g. RTX 40/50 series).
+- `INSPECT=1` adds the engine inspector and per-layer timing.
+- `EXPORT_ARGS="--checkpoint weights.pth"` passes extra arguments to `export_onnx.py`.
+- Files are named `models/<model>_bs<batch>.*`, so different models and batch sizes do not overwrite each other.
+- The number of calibration images must be a multiple of the batch size; `quantize.py` trims it if needed.
+
+**Why batch size matters:** with batch 1, a small model such as ResNet-50 finishes in well under a
+millisecond on a modern GPU, and the time is dominated by fixed per-layer overhead rather than
+arithmetic. INT8 then often brings no speed-up, or is even slower than FP16. The INT8 advantage shows up
+when the GPU has enough work: larger batch sizes and larger models.
 
 ## Evaluation output
 
