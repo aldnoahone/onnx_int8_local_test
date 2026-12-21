@@ -3,8 +3,10 @@
 #   export (FP32 + FP16) -> calibration data -> INT8 (and optionally FP8) quantization
 #   -> evaluate FP32, FP16 and quantized models -> compare predictions -> summary table
 #
-# Usage:
-#   ./run_pipeline.sh <timm_model> <batch_size> <dataset_dir> [calib_images] [eval_images]
+# Usage (arguments are positional; the last two are optional numbers, default 512 and 500):
+#   ./run_pipeline.sh <timm_model> <batch_size> <dataset_dir> [<calib_images>] [<eval_images>]
+#   e.g. 50 calibration images and 50 evaluation images:
+#   ./run_pipeline.sh resnet50 1 ~/datasets/imagenetv2 50 50
 #
 # Examples:
 #   ./run_pipeline.sh resnet50 1  ~/datasets/imagenetv2
@@ -28,6 +30,25 @@ BS=${2:-1}
 DATA=${3:?"dataset folder required"}
 CALIB=${4:-512}   # 512 is a multiple of every power-of-two batch size up to 512
 EVAL=${5:-500}
+USAGE_EXAMPLE="./run_pipeline.sh resnet50 1 ~/datasets/imagenetv2 50 50"
+
+# Positional arguments must be plain numbers (e.g. "50", not "calib_images=50")
+for pair in "batch_size:$BS" "calib_images:$CALIB" "eval_images:$EVAL"; do
+    name=${pair%%:*}; value=${pair#*:}
+    if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: $name must be a plain number, got '$value'."
+        echo "       Pass the numbers only, in order, e.g.:  ${USAGE_EXAMPLE}"
+        exit 1
+    fi
+done
+if (( CALIB < BS )); then
+    echo "ERROR: calib_images ($CALIB) must be at least the batch size ($BS)."
+    exit 1
+fi
+if (( CALIB < 500 )); then
+    echo "Note: $CALIB calibration images. TensorRT recommends at least 500; fewer is fine for a quick test,"
+    echo "      but INT8 accuracy may be lower than with a full calibration set."
+fi
 
 TAG="${MODEL}_bs${BS}"
 OUT="models/${TAG}"

@@ -3,8 +3,8 @@
 #   prepare (fixed batch, FP32 + FP16) -> calibration data -> INT8 (and optionally FP8) quantization
 #   -> evaluate FP32, FP16 and quantized models -> compare outputs -> summary table
 #
-# Usage:
-#   ./run_pipeline_onnx.sh <model.onnx> <batch_size> <preprocess.json> <calib_dir> <eval_dir> [calib_images] [eval_images]
+# Usage (arguments are positional; the last two are optional numbers, default 512 and 500):
+#   ./run_pipeline_onnx.sh <model.onnx> <batch_size> <preprocess.json> <calib_dir> <eval_dir> [<calib_images>] [<eval_images>]
 #
 #   preprocess.json  preprocessing used in training (see preprocess_example.json)
 #   calib_dir        images for calibration (any folder, searched recursively)
@@ -40,6 +40,25 @@ CALIB_DIR=${4:?"calibration image folder required"}
 EVAL_DIR=${5:?"evaluation image folder required"}
 CALIB=${6:-512}
 EVAL=${7:-500}
+USAGE_EXAMPLE="./run_pipeline_onnx.sh my_model.onnx 1 pre.json ~/data/calib ~/data/eval 50 50"
+
+# Positional arguments must be plain numbers (e.g. "50", not "calib_images=50")
+for pair in "batch_size:$BS" "calib_images:$CALIB" "eval_images:$EVAL"; do
+    name=${pair%%:*}; value=${pair#*:}
+    if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: $name must be a plain number, got '$value'."
+        echo "       Pass the numbers only, in order, e.g.:  ${USAGE_EXAMPLE}"
+        exit 1
+    fi
+done
+if (( CALIB < BS )); then
+    echo "ERROR: calib_images ($CALIB) must be at least the batch size ($BS)."
+    exit 1
+fi
+if (( CALIB < 500 )); then
+    echo "Note: $CALIB calibration images. TensorRT recommends at least 500; fewer is fine for a quick test,"
+    echo "      but INT8 accuracy may be lower than with a full calibration set."
+fi
 
 NAME=$(basename "$SRC" .onnx)
 TAG="${NAME}_bs${BS}"

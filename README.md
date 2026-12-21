@@ -74,7 +74,10 @@ If pretrained weights cannot be downloaded:
 ## One-command pipeline (Linux / WSL)
 
 ```bash
-./run_pipeline.sh <timm_model> <batch_size> <dataset_dir> [calib_images=512] [eval_images=500]
+# arguments are positional; the last two are optional numbers (defaults: 512 calibration, 500 evaluation images)
+./run_pipeline.sh <timm_model> <batch_size> <dataset_dir> [<calib_images>] [<eval_images>]
+
+./run_pipeline.sh resnet50 1  ~/datasets/imagenetv2 50 50      # quick test: 50 calibration + 50 evaluation images
 
 ./run_pipeline.sh resnet50 1  ~/datasets/imagenetv2
 ./run_pipeline.sh resnet50 32 ~/datasets/imagenetv2
