@@ -257,7 +257,8 @@ def main() -> None:
     print(f"Evaluating {len(samples)} images...")
 
     top1 = top5 = 0
-    prep_s = infer_s = 0.0
+    prep_ms_per_image: list[float] = []   # one entry per batch
+    infer_ms_per_batch: list[float] = []
     all_logits = []
     t_start = time.perf_counter()
     for start in range(0, len(samples), bs):
@@ -270,8 +271,8 @@ def main() -> None:
         t1 = time.perf_counter()
         logits = runner.infer(x)[:len(chunk)]  # includes CPU->GPU copy, inference, GPU->CPU copy
         t2 = time.perf_counter()
-        prep_s += t1 - t0
-        infer_s += t2 - t1
+        prep_ms_per_image.append((t1 - t0) * 1000 / len(chunk))
+        infer_ms_per_batch.append((t2 - t1) * 1000)
 
         all_logits.append(logits)
         labels = np.array([label for _, label in chunk])
@@ -281,9 +282,14 @@ def main() -> None:
     total_s = time.perf_counter() - t_start
 
     n = len(samples)
-    n_batches = -(-n // bs)
     gpu_mean = gpu_ms.mean()
     acc1, acc5 = top1 / n * 100, top5 / n * 100
+
+    # The first batch is slower (first image decode, first host<->GPU copies, memory allocation,
+    # GPU clocks ramping up ...). Exclude it from the averages, but show it separately.
+    steady = slice(1, None) if len(infer_ms_per_batch) > 1 else slice(None)
+    infer_steady = np.array(infer_ms_per_batch[steady])
+    prep_steady = np.array(prep_ms_per_image[steady])
 
     print("\n" + "=" * 60)
     print(f"Model: {args.onnx.name} (batch={bs})")
@@ -292,13 +298,14 @@ def main() -> None:
     print(f"Top-1 accuracy: {acc1:.2f}%")
     print(f"Top-5 accuracy: {acc5:.2f}%")
     print("-" * 60)
-    print(f"GPU latency (compute only, {len(gpu_ms)} runs)")
+    print(f"GPU latency (compute only, {len(gpu_ms)} runs after 50 warm-up runs)")
     print(f"  mean   {gpu_mean:.3f} ms / batch = {gpu_mean / bs:.3f} ms / image")
     print(f"  median {np.median(gpu_ms):.3f} ms, P99 {np.percentile(gpu_ms, 99):.3f} ms")
     print(f"  throughput {bs / gpu_mean * 1000:.0f} images / s")
-    print("Average time during evaluation")
-    print(f"  inference (incl. GPU copies) {infer_s / n_batches * 1000:.3f} ms / batch")
-    print(f"  image loading + preprocessing {prep_s / n * 1000:.2f} ms / image")
+    print("Time during evaluation (first batch excluded from mean / median)")
+    print(f"  inference (incl. GPU copies)  mean {infer_steady.mean():.3f}, median {np.median(infer_steady):.3f} ms / batch")
+    print(f"  image loading + preprocessing mean {prep_steady.mean():.2f}, median {np.median(prep_steady):.2f} ms / image")
+    print(f"  first batch: inference {infer_ms_per_batch[0]:.3f} ms, preprocessing {prep_ms_per_image[0]:.2f} ms / image")
     print(f"  total evaluation time         {total_s:.1f} s")
     print("=" * 60)
 
@@ -309,7 +316,7 @@ def main() -> None:
                     "infer_ms_per_batch,prep_ms_per_image\n")
         f.write(f"{args.onnx.name},{bs},{n},{acc1:.2f},{acc5:.2f},{gpu_mean:.3f},"
                 f"{np.median(gpu_ms):.3f},{np.percentile(gpu_ms, 99):.3f},"
-                f"{infer_s / n_batches * 1000:.3f},{prep_s / n * 1000:.2f}\n")
+                f"{infer_steady.mean():.3f},{prep_steady.mean():.2f}\n")
     print(f"Results appended to {args.results}")
 
     # Save the output for every image, so compare_preds.py can compare two models image by image

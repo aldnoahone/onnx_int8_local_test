@@ -92,7 +92,8 @@ At the end, `evaluate.py` prints:
 
 - Top-1 / top-5 accuracy
 - GPU latency (compute only): mean, median, P99, throughput
-- Average time during evaluation: inference (incl. GPU copies), image loading + preprocessing, total time
+- Time during evaluation: inference (incl. GPU copies) and image loading + preprocessing (mean and median,
+  first batch excluded and shown separately), total time. The GPU latency above already excludes 50 warm-up runs.
 
 Each result is appended to `results.csv` so FP16 and INT8 can be compared side by side.
 
