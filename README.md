@@ -16,6 +16,9 @@
 | `prep_calib.py` | 从本地图片文件夹生成 `calib.npy` | `image_prep.py` |
 | `quantize.py` | 调用 ModelOpt 做 INT8 / FP8 量化 | `python -m modelopt.onnx.quantization` |
 | `evaluate.py` | 构建强类型 TensorRT 引擎，评估 top-1/top-5 精度和延迟 | `evaluate.py` |
+| `trt_tools.py` | 引擎检查器（每层精度）和逐层耗时分析，供 `evaluate.py` 调用 | — |
+| `inspect_onnx.py` | 查看 ONNX 结构：算子统计、哪些层被量化、Q/DQ 尺度类型 | — |
+| `compare_preds.py` | 逐张比较两个模型的预测，判断精度差异是否显著 | — |
 | `check_trt_deps.py` | 检查 ONNX Runtime 的 TensorRT EP 需要哪个主版本的 TensorRT | — |
 
 ## 前提条件
@@ -54,6 +57,34 @@ uv run python evaluate.py --onnx models/resnet50.int8.onnx --imagenet D:\dataset
 
 - `export_onnx.py --no_pretrained`：用随机权重跑通流程（精度没有意义）
 - `export_onnx.py --checkpoint path\to\weights.pth`：加载本地权重（state_dict）
+
+## 学习用的分析工具
+
+```bash
+# 量化前后的 ONNX 结构对比：哪些算子被插入了 Q/DQ，哪些计算层保留了高精度
+uv run python inspect_onnx.py models/resnet50.onnx models/resnet50.int8.onnx
+
+# 引擎检查器 + 逐层耗时（只分析，不评估精度）
+uv run python evaluate.py --onnx models/resnet50.int8.onnx --inspect --profile --no_eval
+uv run python evaluate.py --onnx models/resnet50.fp16.onnx --inspect --profile --no_eval
+
+# 逐张比较 FP16 和 INT8 的预测（先分别用 evaluate.py 评估，会自动保存 .preds.npz）
+uv run python compare_preds.py models/resnet50.fp16.preds.npz models/resnet50.int8.preds.npz
+```
+
+- `--inspect`：每层实际使用的精度、没有用上 INT8 的计算层、Reformat（格式转换）层数量。
+  完整信息另存为 `<模型>.layers.json`。加 `--inspect_all` 显示逐层明细。
+- `--profile`：最慢的 15 层，以及 INT8 / FP16 层各占多少时间。
+- `compare_preds.py`：预测一致率、"一个对一个错"的图片数，以及 McNemar 检验 p 值
+  （p ≥ 0.05 说明精度差异在统计上不显著）。
+- 用旧版脚本构建的缓存引擎没有逐层信息，需要加 `--rebuild` 重新构建。
+
+其他推荐工具（不需要写进项目依赖，用 `uv run --with` 临时使用）：
+
+- Netron：图形化查看 ONNX 结构。`uv run --with netron netron models/resnet50.int8.onnx`，
+  然后在浏览器打开显示的地址（WSL 中在 Windows 浏览器打开 `http://localhost:8080`）。
+- Polygraphy：NVIDIA 的模型调试工具，可以比较 ONNX Runtime 和 TensorRT 的逐层输出，
+  定位精度问题。`uv run --with polygraphy polygraphy inspect model models/resnet50.int8.onnx`
 
 ## 在 WSL 中运行
 

@@ -12,3 +12,5 @@ models/
 trt_cache/
 *.files.txt
 results.csv
+*.npz
+*.layers.json

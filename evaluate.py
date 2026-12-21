@@ -15,6 +15,12 @@
     ImageNet：    val/n01440764/ ... （1000 个 WordNet ID 文件夹，排序后的顺序 = 类别编号）
 
 校准和评估只能用同一个数据集时，加 --exclude calib.files.txt 跳过已用于校准的图片。
+
+学习用的分析选项（可以组合使用）:
+    --inspect / --inspect_all   引擎检查器：每层实际使用的精度（INT8 / FP16 ...）
+    --profile                   逐层耗时：哪些层最慢、各精度的层各占多少时间
+    --no_eval                   只做以上分析和测速，不评估精度
+每次评估都会保存逐张预测结果 <onnx>.preds.npz，用 compare_preds.py 比较两个模型。
 """
 
 import argparse
@@ -27,6 +33,7 @@ import tensorrt as trt
 from PIL import Image
 
 from common import get_eval_transform, load_labeled_images
+from trt_tools import inspect_engine, profile_layers
 
 class FilteringLogger(trt.ILogger):
     """只显示 WARNING 及以上的 TensorRT 日志，并屏蔽已知无害的提示。
@@ -72,6 +79,8 @@ def build_or_load_engine(onnx_path: Path, rebuild: bool) -> trt.ICudaEngine:
 
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)  # 4 GB 工作空间
+    # 在引擎中记录每层的详细信息（精度、融合了哪些节点等），--inspect / --profile 需要它
+    config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
 
     t0 = time.perf_counter()
     serialized = builder.build_serialized_network(network, config)
@@ -91,6 +100,7 @@ class TrtRunner:
         self.engine = engine
         self.context = engine.create_execution_context()
         names = [engine.get_tensor_name(i) for i in range(engine.num_io_tensors)]
+        self.io_names = names
         self.in_name = next(n for n in names if engine.get_tensor_mode(n) == trt.TensorIOMode.INPUT)
         self.out_name = next(n for n in names if engine.get_tensor_mode(n) == trt.TensorIOMode.OUTPUT)
 
@@ -113,6 +123,12 @@ class TrtRunner:
     @property
     def batch_size(self) -> int:
         return self.in_shape[0]
+
+    @property
+    def bindings(self) -> list[int]:
+        """按张量编号顺序排列的显存地址，供同步执行接口 execute_v2 使用。"""
+        ptr = {self.in_name: self.d_in.data.ptr, self.out_name: self.d_out.data.ptr}
+        return [ptr[n] for n in self.io_names]
 
     def execute(self) -> None:
         self.context.execute_async_v3(self.stream.ptr)
@@ -152,7 +168,7 @@ def select_samples(root: Path, exclude_file: Path | None, max_images: int, seed:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--onnx", type=Path, required=True)
-    parser.add_argument("--imagenet", type=Path, required=True,
+    parser.add_argument("--imagenet", type=Path, default=None,
                         help="评估数据集文件夹（ImageNet 验证集或 ImageNetV2）")
     parser.add_argument("--exclude", type=Path, default=None,
                         help="要跳过的图片清单（prep_calib.py 生成的 calib.files.txt）")
@@ -163,13 +179,39 @@ def main() -> None:
     parser.add_argument("--rebuild", action="store_true", help="忽略缓存，重新构建引擎")
     parser.add_argument("--results", type=Path, default=Path("results.csv"),
                         help="把结果追加到这个 CSV 文件，方便对比多个模型")
+    parser.add_argument("--inspect", action="store_true",
+                        help="用引擎检查器显示每层实际使用的精度（INT8 / FP16 ...）")
+    parser.add_argument("--inspect_all", action="store_true", help="同 --inspect，并列出逐层明细")
+    parser.add_argument("--profile", action="store_true", help="测量每一层的耗时，显示最慢的层")
+    parser.add_argument("--no_eval", action="store_true",
+                        help="只做检查 / 测速，不评估精度（不需要 --imagenet）")
     args = parser.parse_args()
+    if not args.no_eval and args.imagenet is None:
+        parser.error("评估精度需要 --imagenet；只想检查引擎时加 --no_eval")
 
-    runner = TrtRunner(build_or_load_engine(args.onnx, args.rebuild))
+    engine = build_or_load_engine(args.onnx, args.rebuild)
+    runner = TrtRunner(engine)
     bs = runner.batch_size
+
+    layer_prec: dict[str, str] = {}
+    if args.inspect or args.inspect_all or args.profile:
+        try:
+            layer_prec = inspect_engine(engine, runner.context, args.onnx.with_suffix(".layers.json"),
+                                        show_all=args.inspect_all)
+        except Exception as e:  # 检查失败不影响后面的评估
+            print(f"[检查器] 出错：{e}")
+    if args.profile:
+        try:
+            profile_layers(engine, runner.context, runner.bindings, layer_prec)
+        except Exception as e:
+            print(f"[逐层耗时] 出错：{e}")
 
     print("\n测量 GPU 推理延迟...")
     gpu_ms = runner.measure_latency()
+    if args.no_eval:
+        print(f"平均 {gpu_ms.mean():.3f} ms / batch，中位数 {np.median(gpu_ms):.3f} ms，"
+              f"P99 {np.percentile(gpu_ms, 99):.3f} ms（batch={bs}）")
+        return
 
     transform = get_eval_transform(args.model)
     samples = select_samples(args.imagenet, args.exclude, args.max_images, args.seed)
@@ -177,6 +219,7 @@ def main() -> None:
 
     top1 = top5 = 0
     prep_s = infer_s = 0.0
+    all_logits = []
     t_start = time.perf_counter()
     for start in range(0, len(samples), bs):
         chunk = samples[start:start + bs]
@@ -191,6 +234,7 @@ def main() -> None:
         prep_s += t1 - t0
         infer_s += t2 - t1
 
+        all_logits.append(logits)
         labels = np.array([label for _, label in chunk])
         pred5 = np.argsort(-logits, axis=1)[:, :5]
         top1 += int((pred5[:, 0] == labels).sum())
@@ -228,6 +272,16 @@ def main() -> None:
                 f"{np.median(gpu_ms):.3f},{np.percentile(gpu_ms, 99):.3f},"
                 f"{infer_s / n_batches * 1000:.3f},{prep_s / n * 1000:.2f}\n")
     print(f"结果已追加到 {args.results}")
+
+    # 保存每张图片的输出，用 compare_preds.py 逐张比较两个模型
+    preds_path = args.onnx.with_suffix(".preds.npz")
+    np.savez_compressed(
+        preds_path,
+        logits=np.concatenate(all_logits).astype(np.float32),
+        labels=np.array([label for _, label in samples]),
+        files=np.array([f"{f.parent.name}/{f.name}" for f, _ in samples]),
+    )
+    print(f"逐张预测结果已保存到 {preds_path}")
 
 
 if __name__ == "__main__":
