@@ -28,3 +28,38 @@ def get_eval_transform(model_name: str):
 def list_images(folder: Path) -> list[Path]:
     """递归列出文件夹里的所有图片，按路径排序以保证结果可复现。"""
     return sorted(p for p in folder.rglob("*") if p.suffix.lower() in IMAGE_EXTS)
+
+
+def load_labeled_images(root: Path, exclude: set[Path] | None = None) -> list[tuple[Path, int]]:
+    """读取"每个类别一个子文件夹"格式的数据集，返回 (图片路径, 类别编号) 列表。
+
+    支持两种文件夹命名：
+      - ImageNetV2：文件夹名就是类别编号（0 ~ 999），直接按数字取编号。
+        注意不能按名称排序，否则字符串顺序 0, 1, 10, 100... 会让编号全部错位。
+      - ImageNet 官方验证集：文件夹名是 WordNet ID（n01440764 ...），
+        按名称排序后的顺序就是类别编号。
+    exclude 中的图片（例如已经用于校准的图片）会被跳过。
+    """
+    class_dirs = [d for d in root.iterdir() if d.is_dir()]
+    if not class_dirs:
+        raise SystemExit(f"{root} 中没有类别子文件夹")
+
+    if all(d.name.isdigit() for d in class_dirs):
+        labels = {d: int(d.name) for d in class_dirs}
+        print(f"检测到数字命名的类别文件夹（ImageNetV2 格式），共 {len(class_dirs)} 类")
+    else:
+        labels = {d: i for i, d in enumerate(sorted(class_dirs, key=lambda d: d.name))}
+        print(f"按文件夹名称排序确定类别编号（ImageNet 格式），共 {len(class_dirs)} 类")
+    if len(class_dirs) != 1000:
+        print("[警告] 类别文件夹不是 1000 个，请确认数据集是否完整")
+
+    exclude = {p.resolve() for p in (exclude or set())}
+    samples = [
+        (f, labels[d])
+        for d in sorted(class_dirs, key=lambda d: labels[d])
+        for f in sorted(d.iterdir())
+        if f.suffix.lower() in IMAGE_EXTS and f.resolve() not in exclude
+    ]
+    if exclude:
+        print(f"已排除 {len(exclude)} 张用于校准的图片")
+    return samples

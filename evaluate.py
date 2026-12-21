@@ -10,11 +10,11 @@
     uv run python evaluate.py --onnx models/resnet50.fp16.onnx --imagenet D:\\datasets\\imagenet\\val
     uv run python evaluate.py --onnx models/resnet50.int8.onnx --imagenet D:\\datasets\\imagenet\\val
 
-验证集文件夹格式（和 torchvision ImageFolder 相同）:
-    val/
-      n01440764/  xxx.JPEG ...
-      n01443537/  ...
-      ...（共 1000 个类别文件夹，按名称排序后的顺序就是 ImageNet 的类别编号）
+支持两种数据集文件夹格式（详见 common.load_labeled_images）:
+    ImageNetV2：  imagenetv2-matched-frequency-format-val/0/ ... /999/   文件夹名 = 类别编号
+    ImageNet：    val/n01440764/ ... （1000 个 WordNet ID 文件夹，排序后的顺序 = 类别编号）
+
+校准和评估只能用同一个数据集时，加 --exclude calib.files.txt 跳过已用于校准的图片。
 """
 
 import argparse
@@ -26,7 +26,7 @@ import numpy as np
 import tensorrt as trt
 from PIL import Image
 
-from common import IMAGE_EXTS, get_eval_transform
+from common import get_eval_transform, load_labeled_images
 
 LOGGER = trt.Logger(trt.Logger.WARNING)
 
@@ -112,16 +112,11 @@ class TrtRunner:
         return (time.perf_counter() - t0) * 1000 / iters
 
 
-def load_imagenet_val(root: Path, max_images: int | None, seed: int) -> list[tuple[Path, int]]:
-    classes = sorted(d.name for d in root.iterdir() if d.is_dir())
-    if len(classes) != 1000:
-        print(f"[警告] 找到 {len(classes)} 个类别文件夹，不是 1000 个，类别编号可能对不上")
-    samples = [
-        (f, idx)
-        for idx, cls in enumerate(classes)
-        for f in sorted((root / cls).iterdir())
-        if f.suffix.lower() in IMAGE_EXTS
-    ]
+def select_samples(root: Path, exclude_file: Path | None, max_images: int, seed: int):
+    exclude = None
+    if exclude_file:
+        exclude = {Path(line) for line in exclude_file.read_text(encoding="utf-8").splitlines() if line}
+    samples = load_labeled_images(root, exclude)
     if max_images and len(samples) > max_images:
         rng = np.random.default_rng(seed)
         samples = [samples[i] for i in sorted(rng.choice(len(samples), max_images, replace=False))]
@@ -131,9 +126,12 @@ def load_imagenet_val(root: Path, max_images: int | None, seed: int) -> list[tup
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--onnx", type=Path, required=True)
-    parser.add_argument("--imagenet", type=Path, required=True, help="ImageNet 验证集文件夹")
+    parser.add_argument("--imagenet", type=Path, required=True,
+                        help="评估数据集文件夹（ImageNet 验证集或 ImageNetV2）")
+    parser.add_argument("--exclude", type=Path, default=None,
+                        help="要跳过的图片清单（prep_calib.py 生成的 calib.files.txt）")
     parser.add_argument("--model", default="resnet50", help="timm 模型名（用于取预处理配置）")
-    parser.add_argument("--max_images", type=int, default=5000, help="评估图片数量上限；0 表示全部 50000 张")
+    parser.add_argument("--max_images", type=int, default=0, help="评估图片数量上限；0 表示全部")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--rebuild", action="store_true", help="忽略缓存，重新构建引擎")
     args = parser.parse_args()
@@ -142,7 +140,7 @@ def main() -> None:
     print(f"\n推理延迟：{runner.measure_latency():.3f} ms / batch（batch={runner.batch_size}）\n")
 
     transform = get_eval_transform(args.model)
-    samples = load_imagenet_val(args.imagenet, args.max_images or None, args.seed)
+    samples = select_samples(args.imagenet, args.exclude, args.max_images, args.seed)
     print(f"评估 {len(samples)} 张图片...")
 
     top1 = top5 = 0

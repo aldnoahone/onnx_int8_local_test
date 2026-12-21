@@ -9,7 +9,8 @@
 
 注意：
   - TensorRT 建议 CNN 和 ViT 模型至少使用 500 张校准图片。
-  - 不要用评估用的验证集图片做校准，否则评估结果会偏乐观。
+  - 用过的图片会记录在 <out>.files.txt 中。如果校准和评估只能用同一个数据集
+    （例如只有 ImageNetV2），评估时加 --exclude calib.files.txt，避免同一张图既校准又评估。
   - 换成你自己的模型时，要从现场图片中抽取，良品和各类缺陷品都要有。
 """
 
@@ -47,6 +48,11 @@ def main() -> None:
     np.save(args.out, batch)
     print(f"已保存 {args.out}：shape={batch.shape}, dtype={batch.dtype}, "
           f"约 {batch.nbytes / 2**20:.0f} MB")
+
+    # 记录用了哪些图片：校准和评估只能用同一个数据集时，评估时用 --exclude 跳过它们
+    list_file = args.out.with_suffix(".files.txt")
+    list_file.write_text("\n".join(str(f.resolve()) for f in files), encoding="utf-8")
+    print(f"校准图片清单：{list_file}")
 
 
 if __name__ == "__main__":

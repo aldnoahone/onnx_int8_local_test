@@ -10,3 +10,4 @@ models/
 *.npy
 *.engine
 trt_cache/
+*.files.txt

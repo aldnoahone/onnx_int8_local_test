@@ -25,7 +25,10 @@
 - [uv](https://docs.astral.sh/uv/)
 - 能访问 pypi.org 和 pypi.nvidia.com（内网可在外网执行 `uv sync` 后拷贝 `.venv`）
 
-## 运行步骤
+## 运行步骤（以 ImageNetV2 为例）
+
+ImageNetV2 MatchedFrequency：1000 类 × 10 张 = 10,000 张。这里从中抽 500 张做校准，
+剩下的 9,500 张做评估（用 `--exclude` 保证两者不重叠）。
 
 ```bash
 uv sync
@@ -33,30 +36,43 @@ uv sync
 # 1. 导出 FP32 模型，并生成 FP16 基准模型
 uv run python export_onnx.py --out models/resnet50.onnx --fp16
 
-# 2. 生成校准数据（用训练集图片，不要用验证集）
-uv run python prep_calib.py --images D:\datasets\imagenet\train --size 500 --out calib.npy
+# 2. 生成校准数据，同时生成校准图片清单 calib.files.txt
+uv run python prep_calib.py --images D:\datasets\imagenetv2-matched-frequency-format-val --size 500 --out calib.npy
 
 # 3. INT8 量化
 uv run python quantize.py --onnx models/resnet50.onnx --calib calib.npy --out models/resnet50.int8.onnx
 
-# 4. 分别评估 FP16 基准和 INT8 模型
-uv run python evaluate.py --onnx models/resnet50.fp16.onnx --imagenet D:\datasets\imagenet\val
-uv run python evaluate.py --onnx models/resnet50.int8.onnx --imagenet D:\datasets\imagenet\val
+# 4. 分别评估 FP16 基准和 INT8 模型（跳过校准用过的图片）
+uv run python evaluate.py --onnx models/resnet50.fp16.onnx --imagenet D:\datasets\imagenetv2-matched-frequency-format-val --exclude calib.files.txt
+uv run python evaluate.py --onnx models/resnet50.int8.onnx --imagenet D:\datasets\imagenetv2-matched-frequency-format-val --exclude calib.files.txt
 ```
+
+如果有 ImageNet 官方训练集和验证集，就用训练集做校准、验证集做评估，不需要 `--exclude`。
 
 无法下载预训练权重时：
 
 - `export_onnx.py --no_pretrained`：用随机权重跑通流程（精度没有意义）
 - `export_onnx.py --checkpoint path\to\weights.pth`：加载本地权重（state_dict）
 
-## 验证集格式
+## 数据集格式
+
+自动识别以下两种格式：
 
 ```
-val/
+imagenetv2-matched-frequency-format-val/      ImageNetV2：文件夹名就是类别编号
+  0/  *.jpeg
+  1/  *.jpeg
+  ...
+  999/
+
+val/                                          ImageNet 官方验证集：WordNet ID 文件夹
   n01440764/  *.JPEG
   n01443537/  *.JPEG
-  ...（1000 个类别文件夹，按名称排序后的顺序即 ImageNet 类别编号）
+  ...（按名称排序后的顺序即类别编号）
 ```
+
+ImageNetV2 是按原 ImageNet 流程重新采集的测试集，难度更高，精度通常会比 ImageNet 官方验证集低一截。
+量化评估看的是 **FP16 与 INT8 之间的差距**，不必和论文中的 ImageNet 精度直接比较。
 
 ## 注意事项
 
