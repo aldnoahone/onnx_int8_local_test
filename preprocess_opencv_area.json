@@ -1,0 +1,11 @@
+{
+  "_comment": "Training preprocessing: cv2.imread (BGR) -> cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA) -> cv2.cvtColor(BGR2RGB) -> astype(float32) / 255 -> (x - ImageNet mean) / ImageNet std -> HWC to CHW. Set input_size to your model's [height, width]; note cv2.resize takes (width, height).",
+  "input_size": [256, 256],
+  "resize": "direct",
+  "interpolation": "area",
+  "color": "RGB",
+  "scale": 0.00392156862745098,
+  "mean": [0.485, 0.456, 0.406],
+  "std": [0.229, 0.224, 0.225],
+  "layout": "CHW"
+}
