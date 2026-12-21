@@ -21,7 +21,8 @@ The default model is timm's `resnet50`. For other timm classification models
 | `trt_tools.py` | Engine inspector (per-layer precision) and per-layer timing, used by `evaluate.py` | — |
 | `inspect_onnx.py` | ONNX structure: operator counts, which layers are quantized, Q/DQ scale types | — |
 | `compare_preds.py` | Compare two models image by image; is the accuracy difference significant? | — |
-| `run_pipeline.sh` | Linux / WSL: run all steps for one model and batch size, optionally FP8 | — |
+| `summarize_results.py` | Table of FP32 / FP16 / INT8 / FP8 results from `results.csv`, with speed-up and accuracy change | — |
+| `run_pipeline.sh` | Linux / WSL: run all steps for one model and batch size; evaluates FP32, FP16, INT8 (optionally FP8) | — |
 | `check_trt_deps.py` | Windows only: which TensorRT major version ONNX Runtime's TensorRT EP needs | — |
 
 ## Requirements
@@ -75,7 +76,10 @@ If pretrained weights cannot be downloaded:
 FP8=1 INSPECT=1 ./run_pipeline.sh vit_large_patch16_224 32 ~/datasets/imagenetv2
 ```
 
+- FP32, FP16 and INT8 are always evaluated; at the end a table shows accuracy change and speed-up relative to FP32.
 - `FP8=1` also quantizes to FP8 and evaluates it (compute capability >= 8.9, e.g. RTX 40/50 series).
+- `NO_TF32=1` evaluates the FP32 model in true FP32. By default TensorRT may run FP32 convolutions and
+  matrix multiplies on TF32 Tensor Cores (FP32 range, reduced mantissa), which is faster.
 - `INSPECT=1` adds the engine inspector and per-layer timing.
 - `EXPORT_ARGS="--checkpoint weights.pth"` passes extra arguments to `export_onnx.py`.
 - Files are named `models/<model>_bs<batch>.*`, so different models and batch sizes do not overwrite each other.
@@ -95,7 +99,9 @@ At the end, `evaluate.py` prints:
 - Time during evaluation: inference (incl. GPU copies) and image loading + preprocessing (mean and median,
   first batch excluded and shown separately), total time. The GPU latency above already excludes 50 warm-up runs.
 
-Each result is appended to `results.csv` so FP16 and INT8 can be compared side by side.
+Each result is appended to `results.csv`. `summarize_results.py` turns it into one table per model and
+batch size (latest run of each precision), with accuracy change and speed-up relative to FP32
+(`--reference fp16` to compare against FP16, `--filter resnet50_bs32.` to select one model).
 
 When the INT8 model is built, TensorRT converts the FP16 Q/DQ scales to FP32 (two messages per Conv).
 Only the scale factors are converted - weights, activations and the multiply-accumulate work stay INT8 -

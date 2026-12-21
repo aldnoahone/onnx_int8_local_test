@@ -78,7 +78,7 @@ def engine_fingerprint(onnx_path: Path) -> dict:
     return {"onnx_sha256": h.hexdigest(), "tensorrt": trt.__version__, "gpu": gpu}
 
 
-def build_or_load_engine(onnx_path: Path, rebuild: bool) -> trt.ICudaEngine:
+def build_or_load_engine(onnx_path: Path, rebuild: bool, tf32: bool = True) -> trt.ICudaEngine:
     """Build a strongly typed TensorRT engine and cache it as <onnx>.engine.
 
     The cache is reused only if the ONNX file, the TensorRT version and the GPU are unchanged
@@ -88,6 +88,7 @@ def build_or_load_engine(onnx_path: Path, rebuild: bool) -> trt.ICudaEngine:
     meta_path = onnx_path.with_suffix(".engine.json")
     runtime = trt.Runtime(LOGGER)
     fingerprint = engine_fingerprint(onnx_path)
+    fingerprint["tf32"] = tf32
 
     if engine_path.exists() and not rebuild:
         cached = json.loads(meta_path.read_text()) if meta_path.exists() else None
@@ -116,6 +117,10 @@ def build_or_load_engine(onnx_path: Path, rebuild: bool) -> trt.ICudaEngine:
     # Store detailed per-layer information in the engine (precision, fused nodes, ...).
     # Needed by --inspect / --profile.
     config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    # By default TensorRT may run FP32 convolutions / matrix multiplies on TF32 Tensor Cores
+    # (FP32 range, ~10-bit mantissa): faster, slightly less precise. --no_tf32 forces true FP32.
+    if not tf32:
+        config.clear_flag(trt.BuilderFlag.TF32)
 
     t0 = time.perf_counter()
     serialized = builder.build_serialized_network(network, config)
@@ -216,6 +221,8 @@ def main() -> None:
                              "see the same images; 0 = all")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--rebuild", action="store_true", help="ignore the cached engine and rebuild it")
+    parser.add_argument("--no_tf32", action="store_true",
+                        help="run FP32 layers in true FP32 instead of TF32 (TensorRT allows TF32 by default)")
     parser.add_argument("--results", type=Path, default=Path("results.csv"),
                         help="append the results to this CSV file, to compare several models")
     parser.add_argument("--inspect", action="store_true",
@@ -228,7 +235,7 @@ def main() -> None:
     if not args.no_eval and args.imagenet is None:
         parser.error("--imagenet is required for accuracy evaluation; add --no_eval to only inspect the engine")
 
-    engine = build_or_load_engine(args.onnx, args.rebuild)
+    engine = build_or_load_engine(args.onnx, args.rebuild, tf32=not args.no_tf32)
     runner = TrtRunner(engine)
     bs = runner.batch_size
 
@@ -314,7 +321,8 @@ def main() -> None:
         if new_file:
             f.write("model,batch,images,top1,top5,gpu_ms_mean,gpu_ms_median,gpu_ms_p99,"
                     "infer_ms_per_batch,prep_ms_per_image\n")
-        f.write(f"{args.onnx.name},{bs},{n},{acc1:.2f},{acc5:.2f},{gpu_mean:.3f},"
+        label = args.onnx.name + ("+noTF32" if args.no_tf32 else "")
+        f.write(f"{label},{bs},{n},{acc1:.2f},{acc5:.2f},{gpu_mean:.3f},"
                 f"{np.median(gpu_ms):.3f},{np.percentile(gpu_ms, 99):.3f},"
                 f"{infer_steady.mean():.3f},{prep_steady.mean():.2f}\n")
     print(f"Results appended to {args.results}")

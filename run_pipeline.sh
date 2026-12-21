@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the whole pipeline for one timm model and batch size (Linux / WSL):
-#   export -> calibration data -> INT8 (and optionally FP8) quantization
-#   -> evaluate FP16 baseline and quantized models -> compare predictions
+#   export (FP32 + FP16) -> calibration data -> INT8 (and optionally FP8) quantization
+#   -> evaluate FP32, FP16 and quantized models -> compare predictions -> summary table
 #
 # Usage:
 #   ./run_pipeline.sh <timm_model> <batch_size> <dataset_dir> [calib_images] [eval_images]
@@ -14,11 +14,12 @@
 #
 # Environment variables:
 #   FP8=1       also quantize to FP8 and evaluate it (needs compute capability >= 8.9, e.g. RTX 40/50 series)
+#   NO_TF32=1   evaluate the FP32 model in true FP32 instead of TF32 (TensorRT allows TF32 by default)
 #   INSPECT=1   also run the engine inspector and per-layer timing for each model
 #   EXPORT_ARGS extra arguments for export_onnx.py, e.g. EXPORT_ARGS="--checkpoint weights.pth"
 #               or EXPORT_ARGS="--no_pretrained" (random weights, only to test the pipeline)
 #
-# All results are appended to results.csv.
+# All results are appended to results.csv; summarize_results.py prints the comparison table.
 
 set -euo pipefail
 
@@ -32,38 +33,48 @@ TAG="${MODEL}_bs${BS}"
 OUT="models/${TAG}"
 mkdir -p models
 
-echo "=== [1/5] Export ${MODEL} (batch ${BS})"
+# File names: FP32 is models/<tag>.onnx, the others are models/<tag>.<precision>.onnx
+onnx_of()  { [[ "$1" == "fp32" ]] && echo "${OUT}.onnx"      || echo "${OUT}.$1.onnx"; }
+preds_of() { [[ "$1" == "fp32" ]] && echo "${OUT}.preds.npz" || echo "${OUT}.$1.preds.npz"; }
+
+echo "=== [1/6] Export ${MODEL} (batch ${BS}): FP32 + FP16"
 # shellcheck disable=SC2086
 uv run python export_onnx.py --model "$MODEL" --batch_size "$BS" --out "${OUT}.onnx" --fp16 ${EXPORT_ARGS:-}
 
-echo "=== [2/5] Calibration data (${CALIB} images)"
+echo "=== [2/6] Calibration data (${CALIB} images)"
 uv run python prep_calib.py --model "$MODEL" --images "$DATA" --size "$CALIB" --out "calib_${TAG}.npy"
 
-echo "=== [3/5] Quantization"
+echo "=== [3/6] Quantization"
 uv run python quantize.py --onnx "${OUT}.onnx" --calib "calib_${TAG}.npy" --out "${OUT}.int8.onnx"
-VARIANTS="fp16 int8"
+VARIANTS="fp32 fp16 int8"
 if [[ "${FP8:-0}" == "1" ]]; then
     uv run python quantize.py --onnx "${OUT}.onnx" --calib "calib_${TAG}.npy" --out "${OUT}.fp8.onnx" \
         --mode fp8 --method max
     VARIANTS="$VARIANTS fp8"
 fi
 
-echo "=== [4/5] Evaluation (${EVAL} images)"
+echo "=== [4/6] Evaluation (${EVAL} images): ${VARIANTS}"
 EXTRA=()
-if [[ "${INSPECT:-0}" == "1" ]]; then
-    EXTRA=(--inspect --profile)
-fi
+[[ "${INSPECT:-0}" == "1" ]] && EXTRA+=(--inspect --profile)
 for v in $VARIANTS; do
-    uv run python evaluate.py --onnx "${OUT}.${v}.onnx" --model "$MODEL" --imagenet "$DATA" \
-        --exclude "calib_${TAG}.files.txt" --max_images "$EVAL" "${EXTRA[@]}"
+    V_EXTRA=("${EXTRA[@]}")
+    [[ "$v" == "fp32" && "${NO_TF32:-0}" == "1" ]] && V_EXTRA+=(--no_tf32)
+    uv run python evaluate.py --onnx "$(onnx_of "$v")" --model "$MODEL" --imagenet "$DATA" \
+        --exclude "calib_${TAG}.files.txt" --max_images "$EVAL" "${V_EXTRA[@]}"
 done
 
-echo "=== [5/5] Compare with the FP16 baseline"
+echo "=== [5/6] Image-by-image comparison"
+# Every precision against FP32 (the original model) ...
 for v in $VARIANTS; do
-    [[ "$v" == "fp16" ]] && continue
-    uv run python compare_preds.py "${OUT}.fp16.preds.npz" "${OUT}.${v}.preds.npz"
+    [[ "$v" == "fp32" ]] && continue
+    uv run python compare_preds.py "$(preds_of fp32)" "$(preds_of "$v")" --show 0
+done
+# ... and the quantized models against FP16, because their non-quantized layers run in FP16:
+# this isolates the effect of quantization itself.
+for v in $VARIANTS; do
+    [[ "$v" == "fp32" || "$v" == "fp16" ]] && continue
+    uv run python compare_preds.py "$(preds_of fp16)" "$(preds_of "$v")" --show 0
 done
 
-echo
-echo "All results so far (results.csv):"
-column -s, -t < results.csv 2>/dev/null || cat results.csv
+echo "=== [6/6] Summary"
+uv run python summarize_results.py --filter "${TAG}."
