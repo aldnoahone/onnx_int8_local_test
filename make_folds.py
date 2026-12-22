@@ -2,11 +2,15 @@
 Leave-one-sample-out folds as ready-made dataset FOLDERS, for training programs that only accept
 a dataset folder (no way to plug in your own split).
 
-Input: images named  <sample>_<angle>_<frame>[_<variant>].png  in an OK and an NG folder, e.g.
-    data/OK/1_-1_1_ROI.png   data/OK/1_0_7_ROI.png   data/NG/1_0_8_ROI.png   data/OK/4_1_3.png ...
-The optional variant suffix marks versions of the same frame (e.g. _ROI = cropped, none = full image).
-If the folders contain more than one variant, choose one with --variant (ROI, or "none" for files
-without a suffix): cropped and uncropped images must not be mixed.
+Input: images in an OK and an NG folder whose name STARTS with the sample number, e.g.
+    data/OK/1_-1_1_ROI.png   data/OK/1_0_7_ROI_aug01.png   data/NG/1_0_8_ROI.png   data/OK/4_1_3_ROI.png
+Folds are made by the sample number (the first number) only. If the next two parts are numbers they
+are read as angle and frame (used for --exclude_near_ng and the overview); anything after that is a
+suffix. A suffix containing "aug" (e.g. _ROI_aug01) marks an AUGMENTED image: augmented images go
+into training only (with --train_aug include, the default) and never into a test set, because a
+test must use real images. Augmented copies of the test sample are never used for training.
+The rest of the suffix is the variant (e.g. ROI = cropped, none = no suffix); if both cropped and
+uncropped images are present, choose one with --variant: they must not be mixed.
 The same sample number in OK and NG is the same physical sample (its defect frames are in NG,
 its clean frames in OK). Angles may be negative.
 
@@ -42,7 +46,24 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-NAME_RE = re.compile(r"^(?P<sample>\d+)_(?P<angle>-?\d+)_(?P<frame>\d+)(?:_(?P<variant>.+))?$")
+SAMPLE_RE = re.compile(r"^(?P<sample>\d+)(?:_(?P<rest>.*))?$")
+AUG_RE = re.compile(r"(?:^|_)(aug[^_]*)", re.IGNORECASE)
+
+
+def parse_name(stem: str) -> dict | None:
+    """'1_-1_3_ROI_aug01' -> sample 1, angle -1, frame 3, variant 'ROI', aug 'aug01'."""
+    m = SAMPLE_RE.match(stem)
+    if not m:
+        return None
+    parts = (m["rest"] or "").split("_") if m["rest"] else []
+    angle = frame = None
+    if len(parts) >= 2 and re.fullmatch(r"-?\d+", parts[0]) and re.fullmatch(r"\d+", parts[1]):
+        angle, frame, parts = int(parts[0]), int(parts[1]), parts[2:]
+    suffix = "_".join(parts)
+    aug = AUG_RE.search(suffix)
+    variant = AUG_RE.sub("", suffix).strip("_") or "none"
+    return {"sample": int(m["sample"]), "angle": angle, "frame": frame, "variant": variant,
+            "aug": aug.group(1) if aug else ""}
 IMAGE_EXT = {".png", ".bmp", ".jpg", ".jpeg", ".tif", ".tiff"}
 LAYOUTS = {
     "okng": ("train/OK", "test/OK", "test/NG"),
@@ -62,14 +83,13 @@ def scan(folder: Path, label: str) -> list[dict]:
     for p in sorted(folder.rglob("*")):
         if not p.is_file() or p.suffix.lower() not in IMAGE_EXT:
             continue
-        m = NAME_RE.match(p.stem)
-        if not m:
+        info = parse_name(p.stem)
+        if info is None:
             bad.append(p.name)
             continue
-        items.append({"path": p, "label": label, "sample": int(m["sample"]), "angle": int(m["angle"]),
-                      "frame": int(m["frame"]), "variant": m["variant"] or "none"})
+        items.append({"path": p, "label": label, **info})
     if bad:
-        print(f"Warning: {len(bad)} file(s) in {folder.name}/ do not match <sample>_<angle>_<frame>[_<variant>] and are "
+        print(f"Warning: {len(bad)} file(s) in {folder.name}/ do not start with a sample number and are "
               f"ignored, e.g. {bad[:3]}")
     return items
 
@@ -102,6 +122,8 @@ def main() -> None:
                    help="leave out of training the N OK frames before/after each NG frame (same sample and angle)")
     p.add_argument("--variant", default=None,
                    help='which version to use when several exist, e.g. ROI (suffix _ROI) or none (no suffix)')
+    p.add_argument("--train_aug", choices=["include", "exclude"], default="include",
+                   help="use augmented images (suffix with 'aug') of the training samples for training (default include)")
     p.add_argument("--link", choices=["copy", "hard", "sym"], default="copy")
     p.add_argument("--force", action="store_true", help="delete an existing output folder first")
     args = p.parse_args()
@@ -138,30 +160,36 @@ def main() -> None:
 
     # Overview
     samples = sorted({i["sample"] for i in ok + ng})
-    print(f"{len(ok)} OK and {len(ng)} NG images, {len(samples)} samples\n")
-    print(f"  {'sample':>6}  {'OK frames':>9}  {'NG frames':>9}  angles")
+    n_aug = sum(bool(i["aug"]) for i in ok + ng)
+    print(f"{sum(not i['aug'] for i in ok)} OK and {sum(not i['aug'] for i in ng)} NG real images"
+          + (f", {n_aug} augmented" if n_aug else "") + f", {len(samples)} samples\n")
+    print(f"  {'sample':>6}  {'OK real':>7}  {'OK aug':>6}  {'NG real':>7}  {'NG aug':>6}  angles")
     for s in samples:
-        n_ok = sum(i["sample"] == s for i in ok)
-        n_ng = sum(i["sample"] == s for i in ng)
-        angles = sorted({i["angle"] for i in ok + ng if i["sample"] == s})
-        print(f"  {s:>6}  {n_ok:>9}  {n_ng:>9}  {angles}")
+        cnt = Counter((i["label"], bool(i["aug"])) for i in ok + ng if i["sample"] == s)
+        angles = sorted({i["angle"] for i in ok + ng if i["sample"] == s and i["angle"] is not None})
+        print(f"  {s:>6}  {cnt['OK', False]:>7}  {cnt['OK', True]:>6}  {cnt['NG', False]:>7}  {cnt['NG', True]:>6}  "
+              f"{angles if angles else '-'}")
 
     # Same file name in OK and NG = the same frame labelled twice
-    dup = {(i["sample"], i["angle"], i["frame"]) for i in ok} & {(i["sample"], i["angle"], i["frame"]) for i in ng}
+    key = lambda i: (i["sample"], i["angle"], i["frame"], i["aug"])   # noqa: E731
+    dup = {key(i) for i in ok if i["frame"] is not None} & {key(i) for i in ng if i["frame"] is not None}
     if dup:
         print(f"\nWarning: {len(dup)} frame(s) exist in both OK and NG, e.g. {sorted(dup)[:3]} - check the labels.")
 
     # OK frames next to NG frames (may show part of the defect)
     ng_frames = defaultdict(set)
     for i in ng:
-        ng_frames[(i["sample"], i["angle"])].add(i["frame"])
+        if i["frame"] is not None:
+            ng_frames[(i["sample"], i["angle"])].add(i["frame"])
     near = set()
     if args.exclude_near_ng > 0:
         for i in ok:
+            if i["frame"] is None:
+                continue
             frames = ng_frames.get((i["sample"], i["angle"]), ())
             if any(abs(i["frame"] - f) <= args.exclude_near_ng for f in frames):
                 near.add(id(i))
-        print(f"\n{len(near)} OK frame(s) within {args.exclude_near_ng} frame(s) of an NG frame are left out of training.")
+        print(f"\n{len(near)} OK image(s) (incl. augmented) within {args.exclude_near_ng} frame(s) of an NG frame are left out of training.")
 
     if args.out.exists():
         if not args.force and any(args.out.iterdir()):
@@ -170,23 +198,29 @@ def main() -> None:
     args.out.mkdir(parents=True)
 
     rows = []
-    print(f"\n  {'fold':<10} {'train OK':>9} {'test OK':>8} {'test NG':>8}")
+    print(f"\n  {'fold':<10} {'train OK':>9} {'(aug)':>6} {'test OK':>8} {'test NG':>8}")
     for s in samples:
         fold = f"fold_{s}"
         plan = []
-        plan += [(i, train_ok_dir, "train_ok") for i in ok if i["sample"] != s and id(i) not in near]
-        plan += [(i, test_ok_dir, "test_ok") for i in ok if i["sample"] == s]
-        plan += [(i, test_ng_dir, "test_ng") for i in ng if args.all_ng_in_test or i["sample"] == s]
+        plan += [(i, train_ok_dir, "train_ok") for i in ok if i["sample"] != s and id(i) not in near
+                 and (not i["aug"] or args.train_aug == "include")]
+        # test sets: real images only
+        plan += [(i, test_ok_dir, "test_ok") for i in ok if i["sample"] == s and not i["aug"]]
+        plan += [(i, test_ng_dir, "test_ng") for i in ng if (args.all_ng_in_test or i["sample"] == s)
+                 and not i["aug"]]
         for item, sub, role in plan:
             dst = args.out / fold / sub / item["path"].name
             place(item["path"], dst, args.link)
             rows.append({"fold": fold, "role": role, "file": dst.relative_to(args.out).as_posix(),
                          "source": str(item["path"]), "label": item["label"], "sample": item["sample"],
-                         "angle": item["angle"], "frame": item["frame"], "variant": item["variant"],
+                         "angle": "" if item["angle"] is None else item["angle"],
+                         "frame": "" if item["frame"] is None else item["frame"],
+                         "variant": item["variant"], "aug": item["aug"],
                          "held_out": int(item["sample"] == s)})
         c = Counter(role for _, _, role in plan)
+        n_aug_train = sum(1 for i, _, role in plan if role == "train_ok" and i["aug"])
         note = "" if c["test_ng"] else "   <- no NG in test (sample without defect)"
-        print(f"  {fold:<10} {c['train_ok']:>9} {c['test_ok']:>8} {c['test_ng']:>8}{note}")
+        print(f"  {fold:<10} {c['train_ok']:>9} {n_aug_train:>6} {c['test_ok']:>8} {c['test_ng']:>8}{note}")
 
     with (args.out / "folds.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
@@ -196,9 +230,9 @@ def main() -> None:
         "Leave-one-sample-out folds made by make_folds.py\n"
         f"source: {args.data.resolve()}\n"
         f"layout: {train_ok_dir} | {test_ok_dir} | {test_ng_dir}\n"
-        f"variant: {chosen}, all_ng_in_test: {args.all_ng_in_test}, exclude_near_ng: {args.exclude_near_ng}, "
+        f"variant: {chosen}, train_aug: {args.train_aug}, all_ng_in_test: {args.all_ng_in_test}, exclude_near_ng: {args.exclude_near_ng}, "
         f"link: {args.link}\n"
-        "fold_<s>: trained on OK frames of all samples except s, tested on sample s.\n"
+        "fold_<s>: trained on OK images of all samples except s, tested on the real (not augmented) images of sample s.\n"
         "folds.csv lists every file with its fold, role, sample, angle and frame.\n", encoding="utf-8")
     print(f"\nWrote {len(samples)} folds to {args.out}/ (file list: {args.out / 'folds.csv'})")
     if any(not any(i['sample'] == s for i in ng) for s in samples) and not args.all_ng_in_test:
