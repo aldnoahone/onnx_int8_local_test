@@ -1,41 +1,104 @@
 """
-Leave-one-sample-out folds as ready-made dataset FOLDERS, for training programs that only accept
-a dataset folder (no way to plug in your own split).
+make_folds.py - leave-one-sample-out folds as ready-made dataset FOLDERS
 
-Input: images in an OK and an NG folder whose name STARTS with the sample number, e.g.
-    data/OK/1_-1_1_ROI.png   data/OK/1_0_7_ROI_aug01.png   data/NG/1_0_8_ROI.png   data/OK/4_1_3_ROI.png
-Folds are made by the sample number (the first number) only. If the next two parts are numbers they
-are read as angle and frame (used for --exclude_near_ng and the overview); anything after that is a
-suffix. A suffix containing "aug" (e.g. _ROI_aug01) marks an AUGMENTED image: augmented images go
-into training only (with --train_aug include, the default) and never into a test set, because a
-test must use real images. Augmented copies of the test sample are never used for training.
-The rest of the suffix is the variant (e.g. ROI = cropped, none = no suffix). By default variants
-are NOT distinguished: all images are used and only "aug" matters. --variant ROI (or --variant none
-for files without a suffix) uses one variant only, e.g. when cropped and uncropped images are mixed.
-The same sample number in OK and NG is the same physical sample (its defect frames are in NG,
-its clean frames in OK). Angles may be negative.
+PURPOSE
+    For training programs that only accept a dataset folder (no way to plug in your own split).
+    One complete dataset folder is created per sample, so that every sample is evaluated by a model
+    that has never seen any of its images. Splitting by SAMPLE (not by image) is necessary because
+    frames of one sample overlap (a long sample photographed while it moves) and the same defect
+    appears in several frames: a random split by image would put copies of the same surface into
+    both training and test ("data leakage").
 
-For every sample s one fold is created (training on OK images only):
-    train / OK : OK frames of all OTHER samples
-    test  / OK : OK frames of sample s
-    test  / NG : NG frames of sample s
-So no frame of the test sample - and no overlapping neighbour frame - is ever used in training.
+FILE NAMES
+    Images are in an OK folder and an NG folder; each name STARTS with the sample number:
+        data/OK/1_-1_1_ROI.png        sample 1, angle -1, frame 1, variant ROI
+        data/OK/1_0_7_ROI_aug01.png   sample 1, angle 0, frame 7, variant ROI, augmented (aug01)
+        data/NG/1_0_8_ROI.png         sample 1, angle 0, frame 8, defect visible
+        data/OK/4_1_3_ROI.png         sample 4 ...
+    - sample  : the first number. Folds are made by this number ONLY.
+    - angle, frame : the next two parts, if they are numbers (angle may be negative). Only used by
+                --exclude_near_ng and for the overview; names without them still work.
+    - "aug"   : a suffix containing "aug" (e.g. _ROI_aug01, _aug3) marks an AUGMENTED image.
+    - variant : the rest of the suffix (e.g. ROI = cropped; "none" = no suffix). Not distinguished
+                by default, see --variant.
+    The same sample number in OK and NG is the same physical sample: its frames showing the defect
+    are in NG, its clean frames in OK.
 
-    uv run python make_folds.py --data data --out folds
-    uv run python make_folds.py --data data --out folds --layout mvtec        # train/good, test/good, test/defect
+WHAT EACH FOLD CONTAINS  (training on OK images only)
+    fold_<s>/train/OK : OK images of all OTHER samples (+ their augmented images, see --train_aug)
+    fold_<s>/test/OK  : real OK images of sample s
+    fold_<s>/test/NG  : real NG images of sample s (empty for a sample without defect)
+    - Augmented images are never put into a test set: a test must use real images.
+    - Augmented copies of the test sample s are never used for training (they come from sample s).
+    - NG images are never used for training.
+
+OUTPUT
+    <out>/fold_<s>/...   one dataset folder per sample (sub-folder names: --layout, --train_ok ...)
+    <out>/folds.csv      every placed file: fold, role (train_ok / test_ok / test_ng), file, source,
+                         label, sample, angle, frame, variant, aug, held_out (1 = from the test sample)
+    <out>/README.txt     the settings used
+
+EXAMPLES
+    uv run python make_folds.py --data data --out folds --exclude_near_ng 1
+    uv run python make_folds.py --data data --out folds --layout mvtec          # train/good, test/good, test/defect
     uv run python make_folds.py --data data --out folds --train_ok train/ok --test_ok val/ok --test_ng val/ng
+    uv run python make_folds.py --data data --out folds --variant ROI --all_ng_in_test --force
 
-Options for training programs with special needs:
-    --all_ng_in_test   put the NG frames of ALL samples into every test set (for programs that fail
-                       without NG in the test set, e.g. folds of samples without a defect). NG frames are
-                       never trained on, but the clean surface around them is (via neighbouring OK frames),
-                       so detection of other samples' defects may look slightly better than it is.
-    --exclude_near_ng N  leave out of TRAINING the N OK frames before and after each NG frame (same sample
-                       and angle): they may show part of the defect at the image border.
-    --link copy|hard|sym  how files are placed (default copy: works for every program, also Windows ones
-                       reading /mnt/c; hard links save space on the same drive).
+OPTIONS
+    --data DIR          Folder that contains the OK and NG folders. Required.
+    --out DIR           Output folder; fold_<sample>/ folders are created inside. Required.
+    --ok_name, --ng_name NAME
+                        Names of the OK / NG folders inside --data (default OK, NG; case is ignored).
 
-Also writes folds/folds.csv (every file with fold, role, sample, angle, frame) and folds/README.txt.
+    --layout okng|mvtec Sub-folder names inside each fold:
+                          okng  (default): train/OK,   test/OK,   test/NG
+                          mvtec          : train/good, test/good, test/defect  (MVTec AD style,
+                                           used by many anomaly detection programs, e.g. SuperSimpleNet)
+    --train_ok, --test_ok, --test_ng PATH
+                        Override single sub-folder names when your program expects others,
+                        e.g. --train_ok train/ok --test_ok val/ok --test_ng val/ng.
+
+    --exclude_near_ng N Leave out of TRAINING the N OK frames directly before and after each NG frame
+                        of the same sample and angle (default 0 = off). Augmented copies of those
+                        frames are left out too. Why: while the sample moves, a defect enters and leaves
+                        the image gradually. The frames next to an NG frame are labelled OK but may
+                        still show part of the defect at the image border; training on them would teach
+                        the model that "a bit of defect" is normal. Example, angle 0, NG = frames 6-8:
+                            frame   3   4   5  [6   7   8]  9  10  11
+                            N = 1           x   NG  NG  NG  x
+                            N = 2       x   x   NG  NG  NG  x   x       (x = not used for training)
+                        Choose N from how far a defect reaches into neighbouring frames (overlap between
+                        frames). Only affects training; test sets are unchanged.
+
+    --train_aug include|exclude
+                        Whether augmented images of the training samples are used for training
+                        (default include). exclude = train on real images only.
+    --variant all|ROI|none|<name>
+                        all (default): variants are not distinguished, every image is used and only
+                        "aug" matters. ROI: only images whose suffix (without the aug part) is ROI.
+                        none: only images without a suffix. Use it when cropped and uncropped images
+                        are mixed in the same folder - they should not be trained together. With the
+                        default, a note is printed if several variants are found.
+
+    --all_ng_in_test    Put the real NG images of ALL samples into every test set (default off: only the
+                        test sample's own NG). For programs that fail without NG in the test set (folds of
+                        samples without a defect, e.g. when computing AUROC). Caveat: other samples' NG
+                        images were never trained on, but the clean surface around those defects was
+                        (through their neighbouring OK frames), so detecting them may look slightly easier
+                        than for a really new sample. Judge detection by each fold's own sample.
+
+    --link copy|hard|sym
+                        How files are placed: copy (default; works for every program, also Windows
+                        programs reading /mnt/c), hard (hard links: no extra disk space, same drive only),
+                        sym (symbolic links: not readable by Windows programs).
+    --force             Delete an existing, non-empty output folder first (otherwise the script stops).
+
+CHECKS PRINTED
+    - files whose name does not start with a sample number (ignored)
+    - per sample: number of real / augmented OK and NG images and the angles found
+    - image sizes (a note if they differ: check how your program resizes them)
+    - frames that exist in both OK and NG (contradicting labels)
+    - folds without NG in the test set
 """
 
 import argparse
