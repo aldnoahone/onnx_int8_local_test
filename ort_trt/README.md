@@ -9,7 +9,7 @@ check speed and accuracy of that path before writing C# code.
 | | ORT CUDA EP | ORT TensorRT EP (this folder) | native TensorRT (`../evaluate.py`) |
 |---|---|---|---|
 | Q/DQ fusion into INT8 kernels | no (Q, DQ, FP Conv run one by one: INT8 is slow) | yes, by TensorRT | yes |
-| Unsupported operators | - | run on the CUDA EP automatically | build fails |
+| Unsupported operators | - | error (default), or CUDA EP with `--allow_fallback` | build fails |
 | Network typing | - | weakly typed (precisions allowed by flags) | strongly typed |
 | C# | official NuGet | official NuGet, same options | no official API |
 
@@ -64,7 +64,7 @@ All options of `../evaluate.py` for data and metrics work the same way. Addition
 |---|---|
 | `--ep trt\|cuda\|cpu` | execution provider (default `trt`). `--ep cuda` shows how slow unfused Q/DQ is |
 | `--fp16` / `--no_fp16`, `--int8` / `--no_int8` | override the automatic precision flags (see below) |
-| `--strict` | TensorRT only: fail instead of running unsupported nodes on the CUDA EP |
+| `--allow_fallback` | let ORT run nodes TensorRT cannot handle on the CUDA EP (default: TensorRT only, error instead) |
 | `--cuda_graph` | CUDA graph capture: lower CPU launch overhead, helps small batches |
 | `--opt_level 0-5` | TensorRT builder optimization level (default 3) |
 | `--graph_opt` | ORT graph optimizations (default `disable` for trt: TensorRT receives exactly the ONNX graph) |
@@ -98,10 +98,16 @@ Node placement (from one profiled run; the ONNX file has 233 nodes):
   -> the whole model runs inside TensorRT (Q/DQ fusion as in the native path)
 ```
 
-If some operators are not supported by TensorRT they appear as `CUDA EP: n node(s)`, and the graph is
-split into several TensorRT subgraphs. Q/DQ around those nodes is not fused, and each split adds
-copies - the usual reason why INT8 through ORT is slower than native TensorRT. `--strict` turns this
-into an error, so you find out which operator is the problem.
+**By default the scripts run the model in TensorRT only**, with the same guarantee as the native path:
+only the TensorRT EP is registered, ORT's automatic CPU fallback is disabled, ORT graph optimizations
+are off (TensorRT receives exactly the ONNX graph), no operator type is excluded and no subgraph is too
+small for TensorRT. If any node is not supported, session creation fails with the node's name - just
+like a failing native build. The only remaining build difference to the native path is weak vs strong
+typing (ORT 1.30 has no strongly typed option); image preprocessing is the same Python code for both.
+
+With `--allow_fallback`, unsupported nodes run on the CUDA EP and appear as `CUDA EP: n node(s)`; the
+graph is split into several TensorRT subgraphs, Q/DQ around those nodes is not fused, and each split
+adds copies - the usual reason why INT8 through ORT is slower than native TensorRT.
 
 ### Latency
 
@@ -129,7 +135,7 @@ Same arguments and environment variables as the native pipelines:
 MODE=okng THRESHOLD=0.5 ./ort_trt/run_pipeline_onnx_ort.sh my_model.onnx 1 my_pre.json ~/data/calib ~/data/eval 500 500
 ```
 
-Extra environment variables: `ORT_EP=trt|cuda|cpu`, `STRICT=1`, `CUDA_GRAPH=1`, and `SKIP_PREP=1`.
+Extra environment variables: `ORT_EP=trt|cuda|cpu`, `ALLOW_FALLBACK=1`, `CUDA_GRAPH=1`, and `SKIP_PREP=1`.
 
 **Native vs ORT on the same files** (recommended): run the native pipeline first, then the ORT pipeline
 with `SKIP_PREP=1`. It reuses the ONNX files (no re-export / re-quantization), evaluates the same images,
@@ -168,10 +174,12 @@ trt.UpdateOptions(new Dictionary<string, string>
     ["trt_engine_cache_enable"] = "1",
     ["trt_engine_cache_path"] = @"C:\inspection\trt_cache",
     ["trt_timing_cache_enable"] = "1",
+    ["trt_op_types_to_exclude"] = "",
 });
 using var options = SessionOptions.MakeSessionOptionWithTensorrtProvider(trt);
-options.AppendExecutionProvider_CUDA(0);          // for nodes TensorRT cannot run
-options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_DISABLE_ALL;
+options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_DISABLE_ALL;   // TensorRT gets the original graph
+options.AddSessionConfigEntry("session.disable_cpu_ep_fallback", "1");     // TensorRT only: unsupported node = error
+// (to allow fallback instead: options.AppendExecutionProvider_CUDA(0); and drop the line above)
 using var session = new InferenceSession(@"C:\inspection\model.int8.onnx", options);
 ```
 
@@ -189,6 +197,6 @@ Run one warm-up inference at program start: the first run builds or loads the en
 | `CUDA driver version is insufficient` | update the **Windows** NVIDIA driver (WSL uses it); CUDA 13 needs 580 or newer |
 | `TensorrtExecutionProvider` missing from the available providers | CPU package `onnxruntime` installed next to `onnxruntime-gpu`: uninstall `onnxruntime` |
 | Engine deserialization error | engine cache from another TensorRT version: delete `trt_cache_ort/` or use `--rebuild` |
-| Works, but INT8 is not faster | look at the node placement: nodes on the CUDA EP split the graph; compare with `--strict` and with `../evaluate.py --inspect` |
+| Works, but INT8 is not faster | with `--allow_fallback`: look at the node placement (nodes on the CUDA EP split the graph); compare with `../evaluate.py --inspect` |
 
 If `check_ort_trt.py` cannot explain an error, its complete output is the most useful thing to share.

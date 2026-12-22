@@ -17,7 +17,8 @@ Precision flags (TensorRT EP builds a "weakly typed" engine; precisions must be 
 
 Other useful options:
     --ep cuda            same model on ORT's CUDA EP for comparison (Q/DQ is NOT fused: INT8 runs slowly)
-    --strict             TensorRT only: fail instead of placing unsupported nodes on the CUDA EP
+    --allow_fallback     run nodes TensorRT cannot handle on the CUDA EP. Default: TensorRT ONLY -
+                         no ORT graph optimizations, no other EP; unsupported nodes are an error
     --cuda_graph         CUDA graph capture: lower CPU launch overhead, helps small batches
     --inspect            layer information of the engine ORT built (needs the tensorrt Python package)
     --trt_option K=V     any other TRT EP option, e.g. --trt_option trt_layer_norm_fp32_fallback=true
@@ -104,8 +105,10 @@ def main() -> None:
     ort_opts.add_argument("--no_fp16", dest="fp16", action="store_false", help="do not allow FP16")
     ort_opts.add_argument("--int8", dest="int8", action="store_true", default=None, help="allow INT8 (trt_int8_enable)")
     ort_opts.add_argument("--no_int8", dest="int8", action="store_false", help="do not allow INT8")
-    ort_opts.add_argument("--strict", action="store_true",
-                          help="TensorRT EP only: error if any node cannot run in TensorRT")
+    ort_opts.add_argument("--allow_fallback", action="store_true",
+                          help="let ORT run nodes TensorRT cannot handle on the CUDA EP (default: TensorRT "
+                               "only - session creation fails if any node is unsupported, like the native path)")
+    ort_opts.add_argument("--strict", action="store_true", help=argparse.SUPPRESS)   # old name; now the default
     ort_opts.add_argument("--cuda_graph", action="store_true", help="enable CUDA graph capture (trt_cuda_graph_enable)")
     ort_opts.add_argument("--opt_level", type=int, default=3, choices=range(6),
                           help="TensorRT builder optimization level 0-5 (default 3; 5 = slowest build, maybe faster engine)")
@@ -153,7 +156,7 @@ def main() -> None:
 
     sess, cache_dir, all_trt = open_with_placement(
         args.onnx, ep=args.ep, fp16=fp16, int8=int8, cache_root=args.cache_dir if args.ep == "trt" else None,
-        rebuild=args.rebuild, strict=args.strict, cuda_graph=args.cuda_graph, opt_level=args.opt_level,
+        rebuild=args.rebuild, strict=not args.allow_fallback, cuda_graph=args.cuda_graph, opt_level=args.opt_level,
         graph_opt=args.graph_opt, extra_trt_options=parse_trt_options(args.trt_option),
         detailed_build_log=args.verbose, log_level=1 if args.verbose else 3)
     if cache_dir:

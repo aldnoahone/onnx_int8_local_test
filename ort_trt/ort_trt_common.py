@@ -166,14 +166,16 @@ def cache_dir_for(onnx_path: Path, root: Path, flags: dict) -> Path:
 
 def create_session(onnx_path: Path, ep: str = "trt", fp16: bool = False, int8: bool = False,
                    cache_root: Path | None = Path("trt_cache_ort"), rebuild: bool = False,
-                   strict: bool = False, cuda_graph: bool = False, opt_level: int = 3,
+                   strict: bool = True, cuda_graph: bool = False, opt_level: int = 3,
                    graph_opt: str | None = None, extra_trt_options: dict | None = None,
                    detailed_build_log: bool = False, log_level: int = 3,
                    profile_dir: Path | None = None) -> tuple[ort.InferenceSession, Path | None]:
     """Create an InferenceSession. Returns (session, engine cache dir or None).
 
-    ep="trt":  TensorRT EP first, CUDA EP for nodes TensorRT cannot run (as the ORT docs recommend).
-               strict=True: TensorRT only, session creation FAILS if any node is not supported.
+    ep="trt":  strict=True (default): ONLY the TensorRT EP is registered and ORT's automatic CPU
+               fallback is disabled, so every node runs in TensorRT or session creation FAILS -
+               the same guarantee as the native path. strict=False: CUDA EP for nodes TensorRT
+               cannot run (what the ORT docs recommend for general use).
     ep="cuda" / "cpu": for comparison (Q/DQ models are NOT fused there and run slowly).
     graph_opt: ORT graph optimizations. Default "disable" for the TRT EP so that TensorRT receives
                exactly the ONNX graph (as in the native path) and does all fusions itself.
@@ -200,6 +202,8 @@ def create_session(onnx_path: Path, ep: str = "trt", fp16: bool = False, int8: b
             "trt_builder_optimization_level": opt_level,
             "trt_cuda_graph_enable": cuda_graph,
             "trt_detailed_build_log": detailed_build_log,
+            "trt_op_types_to_exclude": "",    # never keep operator types away from TensorRT
+            "trt_min_subgraph_size": 1,       # never move small pieces to another EP
         }
         if cache_root is not None:
             cache_dir = cache_dir_for(onnx_path, cache_root, {"fp16": fp16, "int8": int8, "opt": opt_level,

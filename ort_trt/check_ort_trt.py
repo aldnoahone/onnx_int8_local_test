@@ -56,8 +56,8 @@ HINTS = [
     (r"Failed to load library .*providers_tensorrt",
      "ORT could not load its TensorRT provider library; the line above usually names the missing dependency."),
     (r"Could not find an implementation|NOT_IMPLEMENTED|unsupported|Unsupported",
-     "TensorRT cannot run an operator of this model. Run without --strict so ORT can place it on the CUDA EP, "
-     "and look at the 'Node placement' report."),
+     "TensorRT cannot run an operator of this model (the message names the node). Step 6 retries with "
+     "CUDA EP fallback and shows which nodes would leave TensorRT."),
 ]
 
 

@@ -8,7 +8,7 @@
 #
 # Extra environment variables:
 #   ORT_EP=trt|cuda|cpu   execution provider (default trt; cuda shows how slow unfused Q/DQ is)
-#   STRICT=1              TensorRT only: fail if any node cannot run in TensorRT
+#   ALLOW_FALLBACK=1      let unsupported nodes run on the CUDA EP (default: TensorRT only, error instead)
 #   CUDA_GRAPH=1          enable CUDA graph capture (lower launch overhead for small batches)
 #   SKIP_PREP=1           reuse the ONNX files of an earlier (native) run: only evaluate.
 #                         With native results present, step 5b compares native vs ORT outputs.
@@ -19,7 +19,7 @@ if [[ ! -f run_pipeline_onnx.sh || ! -d ort_trt ]]; then
 fi
 EP=${ORT_EP:-trt}
 ARGS="--ep $EP"
-[[ "${STRICT:-0}" == "1" ]] && ARGS="$ARGS --strict"
+[[ "${ALLOW_FALLBACK:-0}" == "1" ]] && ARGS="$ARGS --allow_fallback"
 [[ "${CUDA_GRAPH:-0}" == "1" ]] && ARGS="$ARGS --cuda_graph"
 export EVALUATOR=ort_trt/evaluate_ort.py PRED_TAG=".ort-$EP" EVAL_ARGS="$ARGS"
 exec ./run_pipeline_onnx.sh "$@"
