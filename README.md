@@ -235,8 +235,9 @@ role, sample, angle and frame.
 
 Folds are made by the **first number of the file name** (the sample). Augmented images (a suffix
 containing `aug`, e.g. `_ROI_aug01`) are used for training only, never in a test set; augmented
-copies of the test sample are never trained on (`--train_aug exclude` leaves them out entirely). If
-both cropped (`_ROI`) and uncropped images are present, choose one with `--variant ROI` / `--variant none`.
+copies of the test sample are never trained on (`--train_aug exclude` leaves them out entirely).
+Other suffixes (variants such as `_ROI`) are not distinguished by default; `--variant ROI` /
+`--variant none` keeps only one, e.g. if cropped and uncropped images are mixed.
 Run `uv run python make_folds.py -h` for details.
 
 ## Running in WSL

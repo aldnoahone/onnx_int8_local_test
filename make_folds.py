@@ -9,8 +9,9 @@ are read as angle and frame (used for --exclude_near_ng and the overview); anyth
 suffix. A suffix containing "aug" (e.g. _ROI_aug01) marks an AUGMENTED image: augmented images go
 into training only (with --train_aug include, the default) and never into a test set, because a
 test must use real images. Augmented copies of the test sample are never used for training.
-The rest of the suffix is the variant (e.g. ROI = cropped, none = no suffix); if both cropped and
-uncropped images are present, choose one with --variant: they must not be mixed.
+The rest of the suffix is the variant (e.g. ROI = cropped, none = no suffix). By default variants
+are NOT distinguished: all images are used and only "aug" matters. --variant ROI (or --variant none
+for files without a suffix) uses one variant only, e.g. when cropped and uncropped images are mixed.
 The same sample number in OK and NG is the same physical sample (its defect frames are in NG,
 its clean frames in OK). Angles may be negative.
 
@@ -120,8 +121,9 @@ def main() -> None:
     p.add_argument("--all_ng_in_test", action="store_true", help="NG frames of all samples in every test set")
     p.add_argument("--exclude_near_ng", type=int, default=0, metavar="N",
                    help="leave out of training the N OK frames before/after each NG frame (same sample and angle)")
-    p.add_argument("--variant", default=None,
-                   help='which version to use when several exist, e.g. ROI (suffix _ROI) or none (no suffix)')
+    p.add_argument("--variant", default="all",
+                   help='use only this variant, e.g. ROI (suffix _ROI) or none (no suffix). '
+                        'Default all: variants are not distinguished, only "aug" marks augmented images')
     p.add_argument("--train_aug", choices=["include", "exclude"], default="include",
                    help="use augmented images (suffix with 'aug') of the training samples for training (default include)")
     p.add_argument("--link", choices=["copy", "hard", "sym"], default="copy")
@@ -131,17 +133,18 @@ def main() -> None:
     ok = scan(find_class_dir(args.data, args.ok_name), "OK")
     ng = scan(find_class_dir(args.data, args.ng_name), "NG")
     variants = Counter(i["variant"] for i in ok + ng)
-    if len(variants) > 1 and args.variant is None:
-        listing = ", ".join(f"{v} ({n} files)" for v, n in sorted(variants.items()))
-        sys.exit(f"The folders contain several image variants: {listing}.\n"
-                 "Choose one with --variant (e.g. --variant ROI, or --variant none for files without a suffix).")
-    chosen = args.variant or next(iter(variants), "none")
-    match = lambda i: i["variant"].lower() == chosen.lower()   # noqa: E731
-    ok, ng = [i for i in ok if match(i)], [i for i in ng if match(i)]
+    listing = ", ".join(f"{v} ({n} files)" for v, n in sorted(variants.items()))
+    if args.variant.lower() == "all":
+        print(f"Variants (not distinguished): {listing}")
+        if len(variants) > 1:
+            print("Note: several variants are used together (e.g. cropped and uncropped). "
+                  "Use --variant to keep only one.")
+    else:
+        ok = [i for i in ok if i["variant"].lower() == args.variant.lower()]
+        ng = [i for i in ng if i["variant"].lower() == args.variant.lower()]
+        print(f"Variant: {args.variant} only   (available: {listing})")
     if not ok:
-        sys.exit(f"No OK images with variant {chosen!r} found (available: {dict(variants)}).")
-    print(f"Variant: {chosen}" + (f"   (other variants ignored: {', '.join(v for v in variants if v.lower() != chosen.lower())})"
-                                  if len(variants) > 1 else ""))
+        sys.exit(f"No OK images found for --variant {args.variant} (available: {listing}).")
     sizes = Counter()
     try:
         from PIL import Image
@@ -230,7 +233,7 @@ def main() -> None:
         "Leave-one-sample-out folds made by make_folds.py\n"
         f"source: {args.data.resolve()}\n"
         f"layout: {train_ok_dir} | {test_ok_dir} | {test_ng_dir}\n"
-        f"variant: {chosen}, train_aug: {args.train_aug}, all_ng_in_test: {args.all_ng_in_test}, exclude_near_ng: {args.exclude_near_ng}, "
+        f"variant: {args.variant}, train_aug: {args.train_aug}, all_ng_in_test: {args.all_ng_in_test}, exclude_near_ng: {args.exclude_near_ng}, "
         f"link: {args.link}\n"
         "fold_<s>: trained on OK images of all samples except s, tested on the real (not augmented) images of sample s.\n"
         "folds.csv lists every file with its fold, role, sample, angle and frame.\n", encoding="utf-8")
