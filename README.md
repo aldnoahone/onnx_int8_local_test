@@ -219,8 +219,8 @@ a random split leaks: neighbouring frames share pixels. Split by **sample** inst
 creates one complete dataset folder per sample, for training programs that only accept a folder:
 
 ```bash
-# images: data/OK/<sample>_<angle>_<frame>.png, data/NG/<sample>_<angle>_<frame>.png
-uv run python make_folds.py --data data --out folds --exclude_near_ng 1
+# images: data/OK/<sample>_<angle>_<frame>[_ROI].png, data/NG/<sample>_<angle>_<frame>[_ROI].png
+uv run python make_folds.py --data data --out folds --variant ROI --exclude_near_ng 1
 #   folds/fold_1/train/OK  <- OK frames of all other samples   (train on OK only)
 #   folds/fold_1/test/OK   <- OK frames of sample 1
 #   folds/fold_1/test/NG   <- NG frames of sample 1
@@ -231,7 +231,9 @@ never seen any of its frames. `--layout mvtec` gives `train/good, test/good, tes
 `--test_ok`, `--test_ng` set any other folder names. `--exclude_near_ng N` keeps the OK frames next to
 an NG frame (which may show part of the defect) out of training. `--all_ng_in_test` adds all NG frames
 to every test set for programs that need NG there. `folds/folds.csv` lists every file with its fold,
-role, sample, angle and frame. Run `uv run python make_folds.py -h` for details.
+role, sample, angle and frame. `--variant ROI` uses only `*_ROI.png` (cropped) images, `--variant none`
+only images without a suffix; with several variants present one must be chosen. Run
+`uv run python make_folds.py -h` for details.
 
 ## Running in WSL
 

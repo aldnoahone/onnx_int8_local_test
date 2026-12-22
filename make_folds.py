@@ -2,8 +2,11 @@
 Leave-one-sample-out folds as ready-made dataset FOLDERS, for training programs that only accept
 a dataset folder (no way to plug in your own split).
 
-Input: images named  <sample>_<angle>_<frame>.png  in an OK and an NG folder, e.g.
-    data/OK/1_-1_1.png   data/OK/1_0_7.png   data/NG/1_0_8.png   data/OK/4_1_3.png ...
+Input: images named  <sample>_<angle>_<frame>[_<variant>].png  in an OK and an NG folder, e.g.
+    data/OK/1_-1_1_ROI.png   data/OK/1_0_7_ROI.png   data/NG/1_0_8_ROI.png   data/OK/4_1_3.png ...
+The optional variant suffix marks versions of the same frame (e.g. _ROI = cropped, none = full image).
+If the folders contain more than one variant, choose one with --variant (ROI, or "none" for files
+without a suffix): cropped and uncropped images must not be mixed.
 The same sample number in OK and NG is the same physical sample (its defect frames are in NG,
 its clean frames in OK). Angles may be negative.
 
@@ -39,7 +42,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-NAME_RE = re.compile(r"^(?P<sample>\d+)_(?P<angle>-?\d+)_(?P<frame>\d+)$")
+NAME_RE = re.compile(r"^(?P<sample>\d+)_(?P<angle>-?\d+)_(?P<frame>\d+)(?:_(?P<variant>.+))?$")
 IMAGE_EXT = {".png", ".bmp", ".jpg", ".jpeg", ".tif", ".tiff"}
 LAYOUTS = {
     "okng": ("train/OK", "test/OK", "test/NG"),
@@ -64,9 +67,9 @@ def scan(folder: Path, label: str) -> list[dict]:
             bad.append(p.name)
             continue
         items.append({"path": p, "label": label, "sample": int(m["sample"]), "angle": int(m["angle"]),
-                      "frame": int(m["frame"])})
+                      "frame": int(m["frame"]), "variant": m["variant"] or "none"})
     if bad:
-        print(f"Warning: {len(bad)} file(s) in {folder.name}/ do not match <sample>_<angle>_<frame> and are "
+        print(f"Warning: {len(bad)} file(s) in {folder.name}/ do not match <sample>_<angle>_<frame>[_<variant>] and are "
               f"ignored, e.g. {bad[:3]}")
     return items
 
@@ -97,14 +100,38 @@ def main() -> None:
     p.add_argument("--all_ng_in_test", action="store_true", help="NG frames of all samples in every test set")
     p.add_argument("--exclude_near_ng", type=int, default=0, metavar="N",
                    help="leave out of training the N OK frames before/after each NG frame (same sample and angle)")
+    p.add_argument("--variant", default=None,
+                   help='which version to use when several exist, e.g. ROI (suffix _ROI) or none (no suffix)')
     p.add_argument("--link", choices=["copy", "hard", "sym"], default="copy")
     p.add_argument("--force", action="store_true", help="delete an existing output folder first")
     args = p.parse_args()
 
     ok = scan(find_class_dir(args.data, args.ok_name), "OK")
     ng = scan(find_class_dir(args.data, args.ng_name), "NG")
+    variants = Counter(i["variant"] for i in ok + ng)
+    if len(variants) > 1 and args.variant is None:
+        listing = ", ".join(f"{v} ({n} files)" for v, n in sorted(variants.items()))
+        sys.exit(f"The folders contain several image variants: {listing}.\n"
+                 "Choose one with --variant (e.g. --variant ROI, or --variant none for files without a suffix).")
+    chosen = args.variant or next(iter(variants), "none")
+    match = lambda i: i["variant"].lower() == chosen.lower()   # noqa: E731
+    ok, ng = [i for i in ok if match(i)], [i for i in ng if match(i)]
     if not ok:
-        sys.exit("No OK images found.")
+        sys.exit(f"No OK images with variant {chosen!r} found (available: {dict(variants)}).")
+    print(f"Variant: {chosen}" + (f"   (other variants ignored: {', '.join(v for v in variants if v.lower() != chosen.lower())})"
+                                  if len(variants) > 1 else ""))
+    sizes = Counter()
+    try:
+        from PIL import Image
+        for i in ok + ng:
+            with Image.open(i["path"]) as im:
+                sizes[im.size] += 1
+        common = ", ".join(f"{w}x{h} ({n})" for (w, h), n in sizes.most_common(4))
+        print(f"Image sizes (width x height): {common}" + (" ..." if len(sizes) > 4 else ""))
+        if len(sizes) > 1:
+            print("Note: the images have different sizes. Check how your program resizes them (aspect ratio!).")
+    except ImportError:
+        pass
     train_ok_dir, test_ok_dir, test_ng_dir = LAYOUTS[args.layout]
     train_ok_dir, test_ok_dir, test_ng_dir = (args.train_ok or train_ok_dir, args.test_ok or test_ok_dir,
                                               args.test_ng or test_ng_dir)
@@ -155,7 +182,7 @@ def main() -> None:
             place(item["path"], dst, args.link)
             rows.append({"fold": fold, "role": role, "file": dst.relative_to(args.out).as_posix(),
                          "source": str(item["path"]), "label": item["label"], "sample": item["sample"],
-                         "angle": item["angle"], "frame": item["frame"],
+                         "angle": item["angle"], "frame": item["frame"], "variant": item["variant"],
                          "held_out": int(item["sample"] == s)})
         c = Counter(role for _, _, role in plan)
         note = "" if c["test_ng"] else "   <- no NG in test (sample without defect)"
@@ -169,7 +196,8 @@ def main() -> None:
         "Leave-one-sample-out folds made by make_folds.py\n"
         f"source: {args.data.resolve()}\n"
         f"layout: {train_ok_dir} | {test_ok_dir} | {test_ng_dir}\n"
-        f"all_ng_in_test: {args.all_ng_in_test}, exclude_near_ng: {args.exclude_near_ng}, link: {args.link}\n"
+        f"variant: {chosen}, all_ng_in_test: {args.all_ng_in_test}, exclude_near_ng: {args.exclude_near_ng}, "
+        f"link: {args.link}\n"
         "fold_<s>: trained on OK frames of all samples except s, tested on sample s.\n"
         "folds.csv lists every file with its fold, role, sample, angle and frame.\n", encoding="utf-8")
     print(f"\nWrote {len(samples)} folds to {args.out}/ (file list: {args.out / 'folds.csv'})")
