@@ -95,8 +95,10 @@ FP8=1 INSPECT=1 ./run_pipeline.sh vit_large_patch16_224 32 ~/datasets/imagenetv2
 - `INSPECT=1` adds the engine inspector and per-layer timing.
 - `EXPORT_ARGS="--checkpoint weights.pth"` passes extra arguments to `export_onnx.py`.
 - `SKIP_PREP=1` skips export, calibration and quantization and reuses the ONNX files of an earlier run.
-- `./ort_trt/run_pipeline_ort.sh` runs the same pipeline with evaluation on ONNX Runtime + TensorRT EP;
-  see [ort_trt/README.md](ort_trt/README.md).
+- `./ort_trt/run_pipeline_ort.sh` runs the same pipeline with evaluation on ONNX Runtime + TensorRT EP.
+  Run it after this pipeline with `SKIP_PREP=1` and the same arguments: its step 5b compares native
+  TensorRT and ORT image by image - the key check before deploying through ORT / C#. See
+  [ort_trt/README.md](ort_trt/README.md#4-step-5b-native-tensorrt-vs-ort-tensorrt-ep-the-key-check).
 - Files are named `models/<model>_bs<batch>.*`, so different models and batch sizes do not overwrite each other.
 - The number of calibration images must be a multiple of the batch size; `quantize.py` trims it if needed.
 

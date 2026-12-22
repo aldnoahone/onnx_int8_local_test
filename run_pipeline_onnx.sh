@@ -132,9 +132,16 @@ if [[ -n "$PRED_TAG" ]]; then
     echo "=== [5b] ${PRED_TAG#.} vs native TensorRT (same model, two runtimes; only if native results exist)"
     for v in $VARIANTS; do
         if [[ -f "$(native_preds_of "$v")" ]]; then
-            uv run python compare_outputs.py "$(native_preds_of "$v")" "$(preds_of "$v")" || true
+            uv run python compare_outputs.py "$(native_preds_of "$v")" "$(preds_of "$v")" "${CMP[@]}" || true
+            if [[ "$MODE" == "class" ]]; then
+                uv run python compare_preds.py "$(native_preds_of "$v")" "$(preds_of "$v")" --show 5 || true
+            fi
+        else
+            echo "($(native_preds_of "$v") not found: run ./run_pipeline_onnx.sh first to compare with native TensorRT)"
         fi
     done
+    echo "Yardstick: the native-vs-ORT difference of each precision should be MUCH smaller than the"
+    echo "FP32-vs-INT8 difference in step 5, and no decision (class / OK-NG) should change."
 fi
 
 echo "=== [6/6] Summary"

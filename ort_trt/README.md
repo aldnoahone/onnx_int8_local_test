@@ -20,8 +20,8 @@ check speed and accuracy of that path before writing C# code.
 | `check_ort_trt.py` | Step-by-step diagnosis of the TRT EP: libraries, versions, two tiny test models, optionally your model. **Run this first.** |
 | `evaluate_ort.py` | Counterpart of `../evaluate.py`: same datasets (`--imagenet`, `--okng`, `--images`), metrics, `results.csv`, `.preds.npz` |
 | `ort_trt_common.py` | Library loading, session creation, node placement report, runner |
-| `run_pipeline_ort.sh` | `../run_pipeline.sh` (timm models) with evaluation on the TRT EP |
-| `run_pipeline_onnx_ort.sh` | `../run_pipeline_onnx.sh` (your own ONNX model) with evaluation on the TRT EP |
+| `run_pipeline_ort.sh` | `../run_pipeline.sh` (timm models) with evaluation on the TRT EP; step 5b compares with native TensorRT |
+| `run_pipeline_onnx_ort.sh` | `../run_pipeline_onnx.sh` (your own ONNX model) with evaluation on the TRT EP; step 5b compares with native TensorRT |
 
 The evaluation loop itself is shared with the native script (`../eval_common.py`), so both compute
 exactly the same metrics. Run everything **from the repository root**.
@@ -137,28 +137,103 @@ MODE=okng THRESHOLD=0.5 ./ort_trt/run_pipeline_onnx_ort.sh my_model.onnx 1 my_pr
 
 Extra environment variables: `ORT_EP=trt|cuda|cpu`, `ALLOW_FALLBACK=1`, `CUDA_GRAPH=1`, and `SKIP_PREP=1`.
 
-**Native vs ORT on the same files** (recommended): run the native pipeline first, then the ORT pipeline
-with `SKIP_PREP=1`. It reuses the ONNX files (no re-export / re-quantization), evaluates the same images,
-and step 5b compares the outputs of both runtimes image by image. `summarize_results.py` then shows
-both in one table:
+To compare with native TensorRT, run the native pipeline first and then this one with `SKIP_PREP=1`:
+see the next section.
+
+## 4. Step 5b: native TensorRT vs ORT TensorRT EP (the key check)
+
+This check answers the question that decides the C# deployment: **does the ORT path (the one C# uses)
+give the same results as native TensorRT?** It compares the outputs of the two runtimes for the same
+ONNX file, image by image. Run it for every model before deploying.
+
+### How to run it
+
+Run the native pipeline first, then the ORT pipeline with `SKIP_PREP=1` and **the same arguments**.
+`SKIP_PREP=1` reuses the same ONNX files and calibration list, and with the same arguments both runs
+evaluate exactly the same images (same `--max_images`, seed and excluded calibration images).
+Step 5b then runs automatically for FP32, FP16 and INT8:
 
 ```bash
+# timm model (classification)
 ./run_pipeline.sh resnet50 1 ~/datasets/imagenetv2 500 500
 SKIP_PREP=1 ./ort_trt/run_pipeline_ort.sh resnet50 1 ~/datasets/imagenetv2 500 500
+
+# your own OK/NG model: also give THRESHOLD, so step 5b counts OK/NG decisions that change
+MODE=okng THRESHOLD=0.5 ./run_pipeline_onnx.sh my_model.onnx 1 my_pre.json ~/data/calib ~/data/eval 500 500
+MODE=okng THRESHOLD=0.5 SKIP_PREP=1 ./ort_trt/run_pipeline_onnx_ort.sh my_model.onnx 1 my_pre.json ~/data/calib ~/data/eval 500 500
 ```
 
-```
-  precision         top-1     diff  ...  ms/batch  ...  speed-up
-  fp32             80.20%    +0.00  ...     1.200  ...     1.00x
-  fp32 ort-trt     80.20%    +0.00  ...     1.250  ...     0.96x
-  fp16 ...
-  int8             79.60%    -0.60  ...     0.450  ...     2.67x
-  int8 ort-trt     79.60%    -0.60  ...     0.480  ...     2.50x
+The same comparison by hand, for one model (both `.preds.npz` files must come from the same images):
+
+| Runtime | Per-image outputs |
+|---|---|
+| native (`evaluate.py`) | `models/<name>_bs<N>.int8.preds.npz` |
+| ORT TensorRT EP (`ort_trt/evaluate_ort.py`) | `models/<name>_bs<N>.int8.ort-trt.preds.npz` |
+
+```bash
+# any model: raw outputs (maps, scores, logits ...); --threshold counts OK/NG decisions that change
+uv run python compare_outputs.py models/my_model_bs1.int8.preds.npz models/my_model_bs1.int8.ort-trt.preds.npz --threshold 0.5
+# classification: top-1 agreement, McNemar test, logit cosine
+uv run python compare_preds.py models/resnet50_bs1.int8.preds.npz models/resnet50_bs1.int8.ort-trt.preds.npz --show 5
 ```
 
-(Example layout, not measured numbers.) Add `ORT_EP=cuda` once to see the unfused CUDA EP for comparison.
+### Example output (illustrative layout, not measured numbers)
 
-## 4. The same settings in C#
+OK/NG model, INT8, `compare_outputs.py ... --threshold 0.5`:
+
+```
+A = my_model_bs1.int8               <- native TensorRT
+B = my_model_bs1.int8.ort-trt       <- ONNX Runtime TensorRT EP
+Images: 500
+------------------------------------------------------------------------
+Output 'anomaly_map'   shape per image (1, 256, 256)   value range in A [0, 3.2]
+  cosine similarity   mean 0.999998  min 0.999990  max 1.000000
+  relative error      mean 4.1e-04  min 1.2e-04  max 1.9e-03
+  ...
+Output 'score'   shape per image (1,)   value range in A [0.12, 2.87]
+  relative error      mean 3.0e-04  ...
+  correlation         0.999999
+  decisions flipped at threshold 0.5: 0 of 500
+```
+
+Classification model, INT8, `compare_preds.py`:
+
+```
+Top-1 accuracy      A  79.60%    B  79.60%    diff +0.00%
+Top-1 agreement     99.80% (1 images differ)
+McNemar test p-value: 1.000
+Logit cosine similarity          mean 0.99999, min 0.99962
+```
+
+### How to read it
+
+Both runtimes run the model in TensorRT (by default the ORT scripts allow nothing else), so the
+results should be practically identical. Judge them in this order:
+
+| Check | Expected | Meaning if not |
+|---|---|---|
+| **Decisions**: `decisions flipped` (OK/NG) or `Top-1 agreement` (classification) | 0 flips / ~100% agreement. A flipped image is usually one whose score lies right at the threshold (`compare_outputs` lists those) | a real difference that affects production |
+| **Size compared with quantization**: native-vs-ORT difference vs. the FP32-vs-INT8 difference from step 5 | **much smaller** (typically by an order of magnitude or more) | the runtime changes the model more than quantization does: investigate |
+| **Cosine / relative error**, per precision | FP32: essentially identical. FP16 / INT8: tiny differences are normal | see below |
+
+Why small differences are normal: the native script builds a *strongly typed* engine, the TRT EP a
+*weakly typed* one (ORT 1.30 has no strongly typed option), and TensorRT picks kernels by timing
+measurements during each build, so two builds can choose different kernels with slightly different
+rounding. Even two native builds of the same file can differ slightly.
+
+If the difference is clearly too large:
+
+1. Compare **FP32** first (native vs ORT). If FP32 already differs, the problem is not precision:
+   check that both runs used the same ONNX file (`SKIP_PREP=1`) and delete stale engines
+   (`--rebuild` in both scripts).
+2. FP32 matches but FP16 / INT8 differ: compare the per-layer precisions with `../evaluate.py --inspect`
+   and `ort_trt/evaluate_ort.py --inspect`. With weak typing TensorRT may run some layers in another
+   precision than the strongly typed engine. For transformer models try
+   `--trt_option trt_layer_norm_fp32_fallback=true`.
+3. Look at the images with the largest error (`--worst`): are they a special case (very dark, saturated,
+   a specific defect type)?
+
+## 5. The same settings in C#
 
 The provider options are the same strings in every language. With `Microsoft.ML.OnnxRuntime.Gpu`:
 
