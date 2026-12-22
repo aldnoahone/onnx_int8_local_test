@@ -22,13 +22,22 @@ PRECISIONS = ["fp32-noTF32", "fp32", "fp16", "bf16", "int8", "fp8", "int4"]
 
 
 def split_name(name: str) -> tuple[str, str]:
-    """'resnet50_bs32.int8.onnx' -> ('resnet50_bs32', 'int8'); 'resnet50_bs32.onnx' -> (..., 'fp32')."""
-    no_tf32 = name.endswith("+noTF32")
-    name = name.removesuffix("+noTF32").removesuffix(".onnx")
+    """'resnet50_bs32.int8.onnx' -> ('resnet50_bs32', 'int8'); 'resnet50_bs32.onnx' -> (..., 'fp32').
+    A '+tag' after the name marks how it was run: '+noTF32' (native, true FP32) or e.g. '+ort-trt'
+    (ort_trt/evaluate_ort.py) -> precision 'int8 ort-trt', shown in the same table."""
+    name, _, tag = name.partition("+")
+    no_tf32 = tag == "noTF32"
+    tag = "" if no_tf32 else tag
+    name = name.removesuffix(".onnx")
     base, _, last = name.rpartition(".")
-    if base and last in PRECISIONS:
-        return base, last
-    return name, "fp32-noTF32" if no_tf32 else "fp32"
+    if not (base and last in PRECISIONS):
+        base, last = name, "fp32-noTF32" if no_tf32 else "fp32"
+    return base, f"{last} {tag}" if tag else last
+
+
+def sort_key(prec: str) -> tuple:
+    p, _, tag = prec.partition(" ")
+    return (PRECISIONS.index(p) if p in PRECISIONS else 99, tag)
 
 
 def num(row: dict, key: str) -> float:
@@ -60,9 +69,11 @@ def main() -> None:
         raise SystemExit("No matching results.")
 
     for base, rows in groups.items():
-        ref = rows.get(args.reference)
-        if ref is None and args.reference == "fp32":       # FP32 evaluated with --no_tf32
-            ref = rows.get("fp32-noTF32")
+        # reference: native result if present, else the same precision run another way (e.g. ORT)
+        candidates = [args.reference] + (["fp32-noTF32"] if args.reference == "fp32" else [])
+        candidates += sorted(k for k in rows if k.split(" ")[0] in candidates)
+        ref_name = next((k for k in candidates if k in rows), None)
+        ref = rows.get(ref_name) if ref_name else None
         first = next(iter(rows.values()))
         bs = int(first["batch"])
 
@@ -76,16 +87,17 @@ def main() -> None:
 
         print("=" * 100)
         print(f"{base}   (batch {bs}, {first['images']} images"
-              + (f", reference = {args.reference})" if ref else f", no {args.reference} result to compare with)"))
+              + (f", reference = {ref_name})" if ref else f", no {args.reference} result to compare with)"))
         print("=" * 100)
-        head = f"  {'precision':<12}"
+        width = max(12, *(len(p) + 1 for p in rows))
+        head = f"  {'precision':<{width}}"
         for title, _, _ in cols:
             head += f"{title:>10}{'diff':>9}"
         head += f"{'ms/batch':>10}{'ms/image':>10}{'P99 ms':>9}{'images/s':>10}{'speed-up':>10}"
         print(head)
-        for prec in sorted(rows, key=lambda p: PRECISIONS.index(p) if p in PRECISIONS else 99):
+        for prec in sorted(rows, key=sort_key):
             r = rows[prec]
-            line = f"  {prec:<12}"
+            line = f"  {prec:<{width}}"
             for _, key, unit in cols:
                 v, rv = num(r, key), num(ref, key) if ref else float("nan")
                 shown = "-" if math.isnan(v) else (f"{v:.2f}%" if unit == "%" else f"{v:.4f}")
@@ -97,7 +109,8 @@ def main() -> None:
             line += f"{ms:>10.3f}{ms / bs:>10.4f}{num(r, 'gpu_ms_p99'):>9.3f}{bs / ms * 1000:>10.0f}{speedup:>10}"
             print(line)
         print()
-    print("Latency = GPU compute only (see evaluate.py). diff and speed-up are relative to the reference.")
+    print("Latency = GPU compute only (see evaluate.py); 'ort-trt' rows: ONNX Runtime TensorRT EP with tensors")
+    print("on the GPU, including ORT's per-run overhead. diff and speed-up are relative to the reference.")
     print("With a few hundred images, small accuracy differences are often noise - check the image-by-image")
     print("comparison (compare_preds.py / compare_outputs.py) before drawing conclusions.")
 

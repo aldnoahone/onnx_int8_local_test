@@ -15,3 +15,5 @@ models/
 *.files.txt
 results.csv
 trt_cache/
+trt_cache_ort/
+*.ort-*.layers*.json

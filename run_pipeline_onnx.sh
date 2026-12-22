@@ -30,6 +30,7 @@
 #   FP8=1         also quantize to FP8 (compute capability >= 8.9)
 #   NO_TF32=1     evaluate the FP32 model in true FP32 instead of TF32
 #   INSPECT=1     engine inspector and per-layer timing for each model
+#   SKIP_PREP=1   reuse the ONNX files of an earlier run (skip steps 1-3)
 
 set -euo pipefail
 
@@ -66,21 +67,35 @@ OUT="models/${TAG}"
 mkdir -p models
 
 onnx_of()  { [[ "$1" == "fp32" ]] && echo "${OUT}.onnx"      || echo "${OUT}.$1.onnx"; }
-preds_of() { [[ "$1" == "fp32" ]] && echo "${OUT}.preds.npz" || echo "${OUT}.$1.preds.npz"; }
+# Step 4 evaluator. Default: native TensorRT. ort_trt/run_pipeline*_ort.sh sets these to run the
+# same pipeline on ONNX Runtime + TensorRT EP (preds files get the suffix .ort-trt).
+EVALUATOR=${EVALUATOR:-evaluate.py}
+PRED_TAG=${PRED_TAG:-}
+read -r -a EVAL_ARGS <<< "${EVAL_ARGS:-}"
+preds_of()        { [[ "$1" == "fp32" ]] && echo "${OUT}${PRED_TAG}.preds.npz" || echo "${OUT}.$1${PRED_TAG}.preds.npz"; }
+native_preds_of() { [[ "$1" == "fp32" ]] && echo "${OUT}.preds.npz" || echo "${OUT}.$1.preds.npz"; }
 
-echo "=== [1/6] Prepare ${SRC} (batch ${BS}): FP32 + FP16"
-uv run python prepare_onnx.py --onnx "$SRC" --out "${OUT}.onnx" --batch_size "$BS" --fp16
-
-echo "=== [2/6] Calibration data (${CALIB} images from ${CALIB_DIR})"
-uv run python prep_calib.py --preprocess "$PRE" --images "$CALIB_DIR" --size "$CALIB" --out "calib_${TAG}.npy"
-
-echo "=== [3/6] Quantization"
-uv run python quantize.py --onnx "${OUT}.onnx" --calib "calib_${TAG}.npy" --out "${OUT}.int8.onnx"
 VARIANTS="fp32 fp16 int8"
-if [[ "${FP8:-0}" == "1" ]]; then
-    uv run python quantize.py --onnx "${OUT}.onnx" --calib "calib_${TAG}.npy" --out "${OUT}.fp8.onnx" \
-        --mode fp8 --method max
-    VARIANTS="$VARIANTS fp8"
+[[ "${FP8:-0}" == "1" ]] && VARIANTS="$VARIANTS fp8"
+if [[ "${SKIP_PREP:-0}" == "1" ]]; then
+    # Reuse the ONNX files and calibration list of an earlier run (e.g. native run -> ORT run)
+    echo "=== [1-3/6] SKIP_PREP=1: reusing existing files"
+    for v in $VARIANTS; do
+        [[ -f "$(onnx_of "$v")" ]] || { echo "ERROR: $(onnx_of "$v") not found - run once without SKIP_PREP=1"; exit 1; }
+    done
+else
+    echo "=== [1/6] Prepare ${SRC} (batch ${BS}): FP32 + FP16"
+    uv run python prepare_onnx.py --onnx "$SRC" --out "${OUT}.onnx" --batch_size "$BS" --fp16
+
+    echo "=== [2/6] Calibration data (${CALIB} images from ${CALIB_DIR})"
+    uv run python prep_calib.py --preprocess "$PRE" --images "$CALIB_DIR" --size "$CALIB" --out "calib_${TAG}.npy"
+
+    echo "=== [3/6] Quantization"
+    uv run python quantize.py --onnx "${OUT}.onnx" --calib "calib_${TAG}.npy" --out "${OUT}.int8.onnx"
+    if [[ "${FP8:-0}" == "1" ]]; then
+        uv run python quantize.py --onnx "${OUT}.onnx" --calib "calib_${TAG}.npy" --out "${OUT}.fp8.onnx" \
+            --mode fp8 --method max
+    fi
 fi
 
 echo "=== [4/6] Evaluation (${EVAL} images): ${VARIANTS}"
@@ -99,7 +114,7 @@ esac
 for v in $VARIANTS; do
     V_EXTRA=("${EXTRA[@]}")
     [[ "$v" == "fp32" && "${NO_TF32:-0}" == "1" ]] && V_EXTRA+=(--no_tf32)
-    uv run python evaluate.py --onnx "$(onnx_of "$v")" "${V_EXTRA[@]}"
+    uv run python "$EVALUATOR" --onnx "$(onnx_of "$v")" "${EVAL_ARGS[@]}" "${V_EXTRA[@]}"
 done
 
 echo "=== [5/6] Output comparison against FP32"
@@ -112,6 +127,15 @@ for v in $VARIANTS; do
         uv run python compare_preds.py "$(preds_of fp32)" "$(preds_of "$v")" --show 0
     fi
 done
+
+if [[ -n "$PRED_TAG" ]]; then
+    echo "=== [5b] ${PRED_TAG#.} vs native TensorRT (same model, two runtimes; only if native results exist)"
+    for v in $VARIANTS; do
+        if [[ -f "$(native_preds_of "$v")" ]]; then
+            uv run python compare_outputs.py "$(native_preds_of "$v")" "$(preds_of "$v")" || true
+        fi
+    done
+fi
 
 echo "=== [6/6] Summary"
 uv run python summarize_results.py --filter "${TAG}."

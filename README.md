@@ -21,6 +21,7 @@ The default model is timm's `resnet50`. For other timm classification models
 | `prep_calib.py` | Create `calib.npy` from a local image folder | `image_prep.py` |
 | `quantize.py` | INT8 / FP8 quantization with ModelOpt | `python -m modelopt.onnx.quantization` |
 | `evaluate.py` | Build a strongly typed TensorRT engine; top-1/top-5 accuracy and latency | `evaluate.py` |
+| `eval_common.py` | Evaluation loop, metrics, `results.csv` and `.preds.npz`, shared by `evaluate.py` and `ort_trt/evaluate_ort.py` | — |
 | `trt_tools.py` | Engine inspector (per-layer precision) and per-layer timing, used by `evaluate.py` | — |
 | `inspect_onnx.py` | ONNX structure: operator counts, which layers are quantized, Q/DQ scale types | — |
 | `okng_metrics.py` | OK/NG metrics: accuracy at a threshold, escapes, overkill, AUROC, suggested thresholds | — |
@@ -30,6 +31,8 @@ The default model is timm's `resnet50`. For other timm classification models
 | `run_pipeline.sh` | Linux / WSL: run all steps for one model and batch size; evaluates FP32, FP16, INT8 (optionally FP8) | — |
 | `run_pipeline_onnx.sh` | Linux / WSL: the same pipeline for your own ONNX model | — |
 | `check_trt_deps.py` | Windows only: which TensorRT major version ONNX Runtime's TensorRT EP needs | — |
+| `check_preprocess.py` | Check that a preprocessing JSON reproduces your training preprocessing exactly | — |
+| [`ort_trt/`](ort_trt/README.md) | **The same evaluation on ONNX Runtime + TensorRT execution provider** (the path a C# program takes), with a diagnosis script for TRT EP errors | — |
 
 ## Requirements
 
@@ -91,6 +94,9 @@ FP8=1 INSPECT=1 ./run_pipeline.sh vit_large_patch16_224 32 ~/datasets/imagenetv2
   matrix multiplies on TF32 Tensor Cores (FP32 range, reduced mantissa), which is faster.
 - `INSPECT=1` adds the engine inspector and per-layer timing.
 - `EXPORT_ARGS="--checkpoint weights.pth"` passes extra arguments to `export_onnx.py`.
+- `SKIP_PREP=1` skips export, calibration and quantization and reuses the ONNX files of an earlier run.
+- `./ort_trt/run_pipeline_ort.sh` runs the same pipeline with evaluation on ONNX Runtime + TensorRT EP;
+  see [ort_trt/README.md](ort_trt/README.md).
 - Files are named `models/<model>_bs<batch>.*`, so different models and batch sizes do not overwrite each other.
 - The number of calibration images must be a multiple of the batch size; `quantize.py` trims it if needed.
 
