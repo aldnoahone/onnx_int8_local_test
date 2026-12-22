@@ -31,6 +31,7 @@ The default model is timm's `resnet50`. For other timm classification models
 | `run_pipeline.sh` | Linux / WSL: run all steps for one model and batch size; evaluates FP32, FP16, INT8 (optionally FP8) | — |
 | `run_pipeline_onnx.sh` | Linux / WSL: the same pipeline for your own ONNX model | — |
 | `check_trt_deps.py` | Windows only: which TensorRT major version ONNX Runtime's TensorRT EP needs | — |
+| `make_folds.py` | Leave-one-sample-out folds as ready-made dataset folders (for training programs that only take a folder) | — |
 | `check_preprocess.py` | Check that a preprocessing JSON reproduces your training preprocessing exactly | — |
 | [`ort_trt/`](ort_trt/README.md) | **The same evaluation on ONNX Runtime + TensorRT execution provider** (the path a C# program takes), with a diagnosis script for TRT EP errors | — |
 
@@ -210,6 +211,27 @@ Other useful tools (no need to add them to the project; use them temporarily wit
   then open the address it prints (from WSL, open `http://localhost:8080` in a Windows browser).
 - Polygraphy: NVIDIA's model debugging tool. It can compare layer outputs between ONNX Runtime and
   TensorRT to locate accuracy problems. `uv run --with polygraphy polygraphy inspect model models/resnet50.int8.onnx`
+
+## Few samples: leave-one-sample-out folders
+
+With very few physical samples, and frames that overlap (a long sample photographed while it moves),
+a random split leaks: neighbouring frames share pixels. Split by **sample** instead. `make_folds.py`
+creates one complete dataset folder per sample, for training programs that only accept a folder:
+
+```bash
+# images: data/OK/<sample>_<angle>_<frame>.png, data/NG/<sample>_<angle>_<frame>.png
+uv run python make_folds.py --data data --out folds --exclude_near_ng 1
+#   folds/fold_1/train/OK  <- OK frames of all other samples   (train on OK only)
+#   folds/fold_1/test/OK   <- OK frames of sample 1
+#   folds/fold_1/test/NG   <- NG frames of sample 1
+```
+
+Train and evaluate each `fold_<s>` with your program; every sample is then judged by a model that has
+never seen any of its frames. `--layout mvtec` gives `train/good, test/good, test/defect`; `--train_ok`,
+`--test_ok`, `--test_ng` set any other folder names. `--exclude_near_ng N` keeps the OK frames next to
+an NG frame (which may show part of the defect) out of training. `--all_ng_in_test` adds all NG frames
+to every test set for programs that need NG there. `folds/folds.csv` lists every file with its fold,
+role, sample, angle and frame. Run `uv run python make_folds.py -h` for details.
 
 ## Running in WSL
 
