@@ -223,7 +223,11 @@ File names start with the sample number (`1_-1_3_ROI.png`, `1_-1_3_ROI_aug01.png
 ```bash
 uv run python make_folds.py --data data --out folds --exclude_near_ng 1                     # unsupervised
 uv run python make_folds.py --data data --out folds --exclude_near_ng 1 --mode supervised   # supervised
+uv run python make_folds.py --data data --out folds --mode supervised --test_samples 2,4,6  # one fold: folds/fold_2_4_6/
 ```
+
+`--test_samples 2,4,6` makes a single fold with exactly these samples as test and all others as training
+(both modes). Other folds already in the output folder are kept.
 
 | | unsupervised (default) | supervised |
 |---|---|---|

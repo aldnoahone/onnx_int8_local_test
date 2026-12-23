@@ -4,6 +4,8 @@ make_folds.py - leave-one-sample-out folds as ready-made dataset FOLDERS
 QUICK START
     uv run python make_folds.py --data data --out folds                        # unsupervised (OK only)
     uv run python make_folds.py --data data --out folds --mode supervised      # OK + NG + augs + masks
+    uv run python make_folds.py --data data --out folds --mode supervised --test_samples 2,4,6
+                                             # ONE fold: samples 2, 4, 6 = test -> folds/fold_2_4_6/
 
 TWO MODES  (--mode)
     unsupervised (default) - training on OK images only (e.g. anomaly detection trained on good parts)
@@ -70,6 +72,15 @@ OPTIONS
     --data DIR, --out DIR   Input folder (with OK/ and NG/) and output folder. Required.
     --mode unsupervised|supervised
                         See TWO MODES. Default unsupervised.
+    --test_samples 2,4,6
+                        Make ONE fold with exactly these samples as the test set and all other samples as
+                        training, written to <out>/fold_2_4_6/ (numbers sorted; "2,4,6" or "2 4 6").
+                        Works in both modes with the same rules: no image, aug or mask of samples 2, 4, 6
+                        is used for training. In supervised mode at least one sample with NG images must
+                        remain for training. Other folds already in <out> are kept: only fold_2_4_6 is
+                        written (--force replaces it if it exists), and its file list and settings are
+                        <out>/fold_2_4_6.csv and <out>/fold_2_4_6.txt instead of folds.csv / README.txt.
+                        Default (option not given): one fold per sample (leave-one-sample-out).
     --train_aug include|exclude
                         Augmented images of the training samples in training (default include): in
                         unsupervised mode the augmented OK images, in supervised mode also the augmented
@@ -220,6 +231,7 @@ def main() -> None:
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--mode", choices=["unsupervised", "supervised"], default="unsupervised")
     p.add_argument("--include_ng_in_train", action="store_true", help=argparse.SUPPRESS)  # old name of supervised
+    p.add_argument("--test_samples", nargs="+", default=None, metavar="S")
     p.add_argument("--train_aug", choices=["include", "exclude"], default="include")
     p.add_argument("--exclude_near_ng", type=int, default=0, metavar="N")
     p.add_argument("--variant", default="all")
@@ -338,12 +350,31 @@ def main() -> None:
         return [(cname, by_stem.get(item["path"].stem.lower()) or by_key.get(companion_key(item)))
                 for cname, (by_stem, by_key, _) in companions.items()]
 
+    if args.test_samples is None:
+        folds = {f"fold_{s}": {s} for s in samples}
+    else:
+        words = [w for a in args.test_samples for w in a.split(",") if w.strip()]
+        if not words or not all(w.strip().isdigit() for w in words):
+            sys.exit(f"--test_samples needs sample numbers, e.g. --test_samples 2,4,6 (got {args.test_samples})")
+        chosen = sorted({int(w) for w in words})
+        unknown = [s for s in chosen if s not in samples]
+        if unknown:
+            sys.exit(f"--test_samples: no images of sample(s) {unknown}; available: {samples}")
+        rest = [s for s in samples if s not in chosen]
+        if not any(i["sample"] in rest for i in ok):
+            sys.exit("--test_samples: no sample with OK images is left for training.")
+        if supervised and not any(i["sample"] in rest for i in ng):
+            sys.exit(f"--test_samples: all samples with NG images are in the test set, so supervised training would "
+                     f"have no NG images. Samples with NG: {sorted({i['sample'] for i in ng})}")
+        folds = {"fold_" + "_".join(map(str, chosen)): set(chosen)}
+        print(f"\nOne fold: test samples {chosen}, training samples {rest}")
+
     plans = {}
-    for s in samples:
-        train_ok = [i for i in ok if i["sample"] != s and id(i) not in near and (use_aug or not i["aug"])]
-        train_ng = [i for i in ng if i["sample"] != s and (use_aug or not i["aug"])] if supervised else []
-        test_ok = [i for i in ok if i["sample"] == s and not i["aug"]]
-        test_ng = [i for i in ng if (i["sample"] == s or args.all_ng_in_test) and not i["aug"]]
+    for fold, held in folds.items():
+        train_ok = [i for i in ok if i["sample"] not in held and id(i) not in near and (use_aug or not i["aug"])]
+        train_ng = [i for i in ng if i["sample"] not in held and (use_aug or not i["aug"])] if supervised else []
+        test_ok = [i for i in ok if i["sample"] in held and not i["aug"]]
+        test_ng = [i for i in ng if (i["sample"] in held or args.all_ng_in_test) and not i["aug"]]
         plan = []
         for items, folder, role in ((train_ok, d_train_ok, "train_ok"), (train_ng, d_train_ng, "train_ng"),
                                     (test_ok, d_test_ok, "test_ok"), (test_ng, d_test_ng, "test_ng")):
@@ -352,17 +383,21 @@ def main() -> None:
                 if i["label"] == "NG":     # companions follow their NG image
                     for cname, src in companion_files(i):
                         plan.append((src, Path(folder).parent / cname, f"{role}:{cname}", i))
-        plans[s] = plan
+        plans[fold] = plan
 
     # ---- write
-    if args.out.exists():
-        if any(args.out.iterdir()) and not args.force:
-            sys.exit(f"{args.out} exists and is not empty; use --force to replace it.")
-        shutil.rmtree(args.out)
-    args.out.mkdir(parents=True)
+    # leave-one-out replaces the whole output folder; --test_samples only its own fold folder
+    single = next(iter(folds)) if args.test_samples is not None else None
+    target = args.out / single if single else args.out
+    list_csv = args.out / (f"{single}.csv" if single else "folds.csv")
+    settings_txt = args.out / (f"{single}.txt" if single else "README.txt")
+    if target.exists():
+        if any(target.iterdir()) and not args.force:
+            sys.exit(f"{target} exists and is not empty; use --force to replace it.")
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
     rows, missing = [], defaultdict(set)
-    for s, plan in plans.items():
-        fold = f"fold_{s}"
+    for fold, plan in plans.items():
         for src, folder, role, i in plan:
             if src is None:
                 missing[role.split(":")[1]].add(i["path"].name)
@@ -373,33 +408,35 @@ def main() -> None:
                          "source": str(src), "label": i["label"], "sample": i["sample"],
                          "angle": "" if i["angle"] is None else i["angle"],
                          "frame": "" if i["frame"] is None else i["frame"], "variant": i["variant"],
-                         "aug": i["aug"], "held_out": int(i["sample"] == s)})
-    with (args.out / "folds.csv").open("w", newline="", encoding="utf-8") as f:
+                         "aug": i["aug"], "held_out": int(i["sample"] in folds[fold])})
+    with list_csv.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["fold", "role", "file", "source", "label", "sample", "angle", "frame",
                                           "variant", "aug", "held_out"])
         w.writeheader()
         w.writerows(rows)
-    (args.out / "README.txt").write_text(
-        "Leave-one-sample-out folds made by make_folds.py\n"
+    settings_txt.write_text(
+        (f"{single}: made by make_folds.py --test_samples\n" if single else
+         "Leave-one-sample-out folds made by make_folds.py\n") +
         f"source: {args.data.resolve()}\nmode: {args.mode}, train_aug: {args.train_aug}, variant: {args.variant}, "
         f"exclude_near_ng: {args.exclude_near_ng}, all_ng_in_test: {args.all_ng_in_test}, link: {args.link}\n"
         f"folders: {d_train_ok} | {d_train_ng if supervised else '-'} | {d_test_ok} | {d_test_ng}; companions: "
-        f"{', '.join(companions) or '-'}\nfold_<s>: trained without any file of sample s, tested on the real images "
-        "of sample s. folds.csv lists every file.\n", encoding="utf-8")
+        f"{', '.join(companions) or '-'}\nfold_<numbers>: trained without any file of these samples, tested on "
+        f"their real images. {list_csv.name} lists every file.\n", encoding="utf-8")
 
     # ---- table
-    print(f"\n  {'fold':<9} {'train OK':>8} {'(aug)':>5} {'train NG':>8} {'(aug)':>5} {'train comp':>10}   "
+    width = max(9, *(len(f) for f in folds))
+    print(f"\n  {'fold':<{width}} {'train OK':>8} {'(aug)':>5} {'train NG':>8} {'(aug)':>5} {'train comp':>10}   "
           f"{'test OK':>7} {'test NG':>7} {'test comp':>9}")
     by_fold = defaultdict(list)
     for r in rows:
         by_fold[r["fold"]].append(r)
-    for s in samples:
-        fr = by_fold[f"fold_{s}"]
+    for fold in folds:
+        fr = by_fold[fold]
 
         def cnt(pred) -> int:
             return sum(1 for r in fr if pred(r))
         n_test_ng = cnt(lambda r: r["role"] == "test_ng")
-        print(f"  fold_{s:<4} {cnt(lambda r: r['role'] == 'train_ok'):>8} "
+        print(f"  {fold:<{width}} {cnt(lambda r: r['role'] == 'train_ok'):>8} "
               f"{cnt(lambda r: r['role'] == 'train_ok' and r['aug']):>5} "
               f"{cnt(lambda r: r['role'] == 'train_ng'):>8} {cnt(lambda r: r['role'] == 'train_ng' and r['aug']):>5} "
               f"{cnt(lambda r: r['role'].startswith('train_ng:')):>10}   "
@@ -420,7 +457,7 @@ def main() -> None:
 
     train = [r for r in rows if r["role"].startswith("train")]
     test = [r for r in rows if r["role"].startswith("test")]
-    check(not any(r["held_out"] for r in train), "no file of the test sample in training (images, augs, masks)")
+    check(not any(r["held_out"] for r in train), "no file of the test sample(s) in training (images, augs, masks)")
     check(not any(r["aug"] for r in test), "test sets contain real images only (no augmented images)")
     if use_aug and aug_ok:
         n = sum(r["role"] == "train_ok" and bool(r["aug"]) for r in train)
@@ -443,7 +480,7 @@ def main() -> None:
             n_aug = sum(r["role"] == f"train_ng:{cname}" and bool(r["aug"]) for r in train)
             check(n > 0, f"supervised: {cname} files in training ({n} for {n_ng} NG images, {n_aug} of them "
                          f"for augmented images{'; some missing, see warning above' if n < n_ng else ''})")
-    print(f"\nWrote {len(samples)} folds to {args.out}/ (file list: {args.out / 'folds.csv'})")
+    print(f"\nWrote {len(folds)} fold(s) to {target}/ (file list: {list_csv})")
     if failed:
         sys.exit("Some checks FAILED - do not use these folds; please report the output.")
 
