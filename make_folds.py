@@ -45,14 +45,17 @@ FILE NAMES
     Each name STARTS with the sample ID, followed by "_":
         1_-1_1_ROI.png          sample 1, angle -1, frame 1, variant ROI
         1_0_8_ROI_aug01.png     sample 1, angle 0, frame 8, variant ROI, augmented (aug01)
+        1_-1_c1_roi.png         sample 1, angle -1, frame c1 (frame 1 of the "c" series)
         c1_-1_3_ROI.png         sample c1, angle -1, frame 3
         1_0_8_ROI_mask.png      (in NG_mask/) the mask of 1_0_8_ROI.png
     - sample  : everything before the first "_". Letters, digits and "-" with at least one digit:
                 1, 12, c1, C12, A-3. Folds are made by this ID ONLY (fold_1, fold_c1 ...). Upper/lower
                 case and leading zeros do not matter: C01 and c1 are the same sample; c1 and 1 are
                 DIFFERENT samples. An "_" inside the ID (c_1_0_3.png) is not supported.
-    - angle, frame : the next two parts if they are numbers (angle may be negative). Used only by
-                --exclude_near_ng and the overview; names without them still work.
+    - angle, frame : the next two parts if they are numbers (angle may be negative; the frame may have
+                1-2 letters in front: c1, c2 ...). Used only by --exclude_near_ng and the overview;
+                names without them still work. Frames with a different letter prefix are separate
+                series: c5 is a neighbour of c6, but not of 6.
     - augmented : "aug" anywhere after the frame number, in any case and with or without a
                 separator: _aug01, _AUG1, aug01, -aug01, _augmented ... ; or a folder whose name
                 contains "aug" (NG_aug/, OK/aug/).
@@ -130,6 +133,7 @@ from pathlib import Path
 IMAGE_EXT = {".png", ".bmp", ".jpg", ".jpeg", ".tif", ".tiff"}
 # sample ID = everything before the first "_": letters, digits, "-", with at least one digit (1, c1, A-12)
 SAMPLE_RE = re.compile(r"^(?!aug)(?P<sample>[a-z\-]*\d[a-z0-9\-]*)(?:_(?P<rest>.*))?$", re.IGNORECASE)
+FRAME_RE = re.compile(r"(?P<series>[a-z]{0,2})(?P<frame>\d+)", re.IGNORECASE)   # 7, c7
 AUG_RE = re.compile(r"[_\-]?(aug[a-z0-9]*)", re.IGNORECASE)
 COMPANION_TOKENS = {"mask", "masks", "masked", "image", "images", "img", "gt", "label", "labels", "overlay"}
 LAYOUTS = {   # train OK, train NG, test OK, test NG
@@ -155,13 +159,15 @@ def parse_name(stem: str) -> dict | None:
         return None
     parts = m["rest"].split("_") if m["rest"] else []
     angle = frame = None
-    if len(parts) >= 2 and re.fullmatch(r"-?\d+", parts[0]) and re.fullmatch(r"\d+", parts[1]):
-        angle, frame, parts = int(parts[0]), int(parts[1]), parts[2:]
+    series = ""                           # letter prefix of the frame number: c7 -> series 'c', frame 7
+    fm = FRAME_RE.fullmatch(parts[1]) if len(parts) >= 2 else None
+    if fm and re.fullmatch(r"-?\d+", parts[0]):
+        angle, series, frame, parts = int(parts[0]), fm["series"].lower(), int(fm["frame"]), parts[2:]
     suffix = "_".join(parts)
     aug = AUG_RE.search(suffix)
     variant = AUG_RE.sub("", suffix).strip("_-") or "none"
     sample = m["sample"]
-    return {"sample": str(int(sample)) if sample.isdigit() else sample, "angle": angle, "frame": frame, "variant": variant,
+    return {"sample": str(int(sample)) if sample.isdigit() else sample, "angle": angle, "series": series, "frame": frame, "variant": variant,
             "aug": aug.group(1).lower() if aug else ""}
 
 
@@ -185,7 +191,7 @@ def scan(folder: Path, label: str, aug_folder: bool = False) -> tuple[list[dict]
 def companion_key(info: dict) -> tuple:
     """Key ignoring mask-type words: 1_0_8_ROI_mask -> (1, 0, 8, 'roi', '')."""
     words = [w for w in re.split(r"[_\-]", info["variant"]) if w and w.lower() not in COMPANION_TOKENS]
-    return sample_key(info["sample"]), info["angle"], info["frame"], ("_".join(words) or "none").lower(), info["aug"]
+    return sample_key(info["sample"]), info["angle"], info["series"], info["frame"], ("_".join(words) or "none").lower(), info["aug"]
 
 
 def classify_folders(root: Path, ok_name: str, ng_name: str, companions: list[str] | None) -> dict:
@@ -301,6 +307,9 @@ def main() -> None:
           + (f"   (ignored: {', '.join(d.name for d in folders['ignored'])})" if folders["ignored"] else ""))
 
     # ---- variant filter
+    first = {}                            # ROI and roi are the same variant
+    for i in ok + ng:
+        i["variant"] = first.setdefault(i["variant"].lower(), i["variant"])
     variants = Counter(i["variant"] for i in ok + ng)
     listing = ", ".join(f"{v} ({n})" for v, n in sorted(variants.items()))
     if args.variant.lower() != "all":
@@ -345,7 +354,7 @@ def main() -> None:
               + ("  ... sizes differ: check how your program resizes them" if len(sizes) > 1 else ""))
     except ImportError:
         pass
-    key = lambda i: (i["sample"], i["angle"], i["frame"], i["aug"])   # noqa: E731
+    key = lambda i: (i["sample"], i["angle"], i["series"], i["frame"], i["aug"])   # noqa: E731
     both = {key(i) for i in ok if i["frame"] is not None} & {key(i) for i in ng if i["frame"] is not None}
     if both:
         print(f"Warning: {len(both)} frame(s) exist in both OK and NG, e.g. {sorted(both)[:3]} - check the labels.")
@@ -358,9 +367,10 @@ def main() -> None:
         ng_frames = defaultdict(set)
         for i in ng:
             if i["frame"] is not None and not i["aug"]:
-                ng_frames[(i["sample"], i["angle"])].add(i["frame"])
+                ng_frames[(i["sample"], i["angle"], i["series"])].add(i["frame"])
         near = {id(i) for i in ok if i["frame"] is not None and any(
-            abs(i["frame"] - f) <= args.exclude_near_ng for f in ng_frames.get((i["sample"], i["angle"]), ()))}
+            abs(i["frame"] - f) <= args.exclude_near_ng for f in ng_frames.get(
+                (i["sample"], i["angle"], i["series"]), ()))}
         print(f"{len(near)} OK image(s) (incl. augmented) within {args.exclude_near_ng} frame(s) of an NG frame "
               "are left out of training.")
 
@@ -426,7 +436,7 @@ def main() -> None:
             rows.append({"fold": fold, "role": role, "file": dst.relative_to(args.out).as_posix(),
                          "source": str(src), "label": i["label"], "sample": i["sample"],
                          "angle": "" if i["angle"] is None else i["angle"],
-                         "frame": "" if i["frame"] is None else i["frame"], "variant": i["variant"],
+                         "frame": "" if i["frame"] is None else f"{i['series']}{i['frame']}", "variant": i["variant"],
                          "aug": i["aug"], "held_out": int(i["sample"] in folds[fold])})
     with list_csv.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["fold", "role", "file", "source", "label", "sample", "angle", "frame",
