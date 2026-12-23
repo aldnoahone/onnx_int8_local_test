@@ -216,33 +216,24 @@ Other useful tools (no need to add them to the project; use them temporarily wit
 
 With very few physical samples, and frames that overlap (a long sample photographed while it moves),
 a random split leaks: neighbouring frames share pixels. Split by **sample** instead. `make_folds.py`
-creates one complete dataset folder per sample, for training programs that only accept a folder:
+creates one complete dataset folder per sample, for training programs that only accept a folder.
+File names start with the sample number (`1_-1_3_ROI.png`, `1_-1_3_ROI_aug01.png`); folders
+`NG_mask/`, `NG_masked_image/` ... next to `NG/` are carried along with their NG images.
 
 ```bash
-# images: data/OK/<sample>_..., data/NG/<sample>_...  e.g. 1_-1_3_ROI.png, 1_-1_3_ROI_aug01.png
-uv run python make_folds.py --data data --out folds --exclude_near_ng 1
-#   folds/fold_1/train/OK  <- OK frames of all other samples   (train on OK only)
-#   folds/fold_1/test/OK   <- OK frames of sample 1
-#   folds/fold_1/test/NG   <- NG frames of sample 1
+uv run python make_folds.py --data data --out folds --exclude_near_ng 1                     # unsupervised
+uv run python make_folds.py --data data --out folds --exclude_near_ng 1 --mode supervised   # supervised
 ```
 
-Train and evaluate each `fold_<s>` with your program; every sample is then judged by a model that has
-never seen any of its frames. `--layout mvtec` gives `train/good, test/good, test/defect`; `--train_ok`,
-`--test_ok`, `--test_ng` set any other folder names. `--exclude_near_ng N` keeps the OK frames next to
-an NG frame (which may show part of the defect) out of training. `--all_ng_in_test` adds all NG frames
-to every test set for programs that need NG there. `folds/folds.csv` lists every file with its fold,
-role, sample, angle and frame.
+| | unsupervised (default) | supervised |
+|---|---|---|
+| train | OK images of the other samples + their augs | the same, plus NG images of the other samples + their augs + their masks (NG_mask, NG_masked_image ...) |
+| test | real OK + real NG of the test sample + masks of those NG | same |
 
-Folds are made by the **first number of the file name** (the sample). Augmented images (a suffix
-containing `aug`, e.g. `_ROI_aug01`) are used for training only, never in a test set; augmented
-copies of the test sample are never trained on (`--train_aug exclude` leaves them out entirely).
-For supervised training, `--include_ng_in_train` also puts the NG images of the training samples
-(and their augmented copies) into `train/NG`; the test sample's images never go into training.
-Folders next to `NG` named `NG_*` (e.g. `NG_mask`, `NG_masked_image`) are carried along: each placed
-NG image takes its mask / masked image (matched by file name) into `train/NG_mask`, `test/NG_mask` ...
-Other suffixes (variants such as `_ROI`) are not distinguished by default; `--variant ROI` /
-`--variant none` keeps only one, e.g. if cropped and uncropped images are mixed.
-Run `uv run python make_folds.py -h` for details.
+In both modes nothing from the test sample is used for training and test sets contain only real images.
+Augmented images are recognised by `aug` in the name (`_aug01`, `aug01`, `-aug01`, `_AUG1` ...) or a folder
+name containing `aug`. After writing, the script checks every fold against these rules and prints
+PASS / FAIL. All options are explained at the top of `make_folds.py` (`uv run python make_folds.py -h`).
 
 ## Running in WSL
 
