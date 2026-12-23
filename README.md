@@ -236,6 +236,8 @@ role, sample, angle and frame.
 Folds are made by the **first number of the file name** (the sample). Augmented images (a suffix
 containing `aug`, e.g. `_ROI_aug01`) are used for training only, never in a test set; augmented
 copies of the test sample are never trained on (`--train_aug exclude` leaves them out entirely).
+For supervised training, `--include_ng_in_train` also puts the NG images of the training samples
+(and their augmented copies) into `train/NG`; the test sample's images never go into training.
 Other suffixes (variants such as `_ROI`) are not distinguished by default; `--variant ROI` /
 `--variant none` keeps only one, e.g. if cropped and uncropped images are mixed.
 Run `uv run python make_folds.py -h` for details.

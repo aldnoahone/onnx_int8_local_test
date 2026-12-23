@@ -24,17 +24,21 @@ FILE NAMES
     The same sample number in OK and NG is the same physical sample: its frames showing the defect
     are in NG, its clean frames in OK.
 
-WHAT EACH FOLD CONTAINS  (training on OK images only)
+WHAT EACH FOLD CONTAINS
     fold_<s>/train/OK : OK images of all OTHER samples (+ their augmented images, see --train_aug)
+    fold_<s>/train/NG : only with --include_ng_in_train: NG images of all OTHER samples
+                        (+ their augmented images, see --train_aug)
     fold_<s>/test/OK  : real OK images of sample s
     fold_<s>/test/NG  : real NG images of sample s (empty for a sample without defect)
     - Augmented images are never put into a test set: a test must use real images.
-    - Augmented copies of the test sample s are never used for training (they come from sample s).
-    - NG images are never used for training.
+    - Nothing from the test sample s is used for training: not its OK or NG images, not their
+      augmented copies.
+    - By default NG images are not used for training (OK-only training, e.g. unsupervised
+      anomaly detection); --include_ng_in_train is for supervised training.
 
 OUTPUT
     <out>/fold_<s>/...   one dataset folder per sample (sub-folder names: --layout, --train_ok ...)
-    <out>/folds.csv      every placed file: fold, role (train_ok / test_ok / test_ng), file, source,
+    <out>/folds.csv      every placed file: fold, role (train_ok / train_ng / test_ok / test_ng), file, source,
                          label, sample, angle, frame, variant, aug, held_out (1 = from the test sample)
     <out>/README.txt     the settings used
 
@@ -43,6 +47,7 @@ EXAMPLES
     uv run python make_folds.py --data data --out folds --layout mvtec          # train/good, test/good, test/defect
     uv run python make_folds.py --data data --out folds --train_ok train/ok --test_ok val/ok --test_ng val/ng
     uv run python make_folds.py --data data --out folds --variant ROI --all_ng_in_test --force
+    uv run python make_folds.py --data data --out folds --include_ng_in_train --exclude_near_ng 1   # supervised
 
 OPTIONS
     --data DIR          Folder that contains the OK and NG folders. Required.
@@ -51,12 +56,22 @@ OPTIONS
                         Names of the OK / NG folders inside --data (default OK, NG; case is ignored).
 
     --layout okng|mvtec Sub-folder names inside each fold:
-                          okng  (default): train/OK,   test/OK,   test/NG
-                          mvtec          : train/good, test/good, test/defect  (MVTec AD style,
-                                           used by many anomaly detection programs, e.g. SuperSimpleNet)
-    --train_ok, --test_ok, --test_ng PATH
+                          okng  (default): train/OK,   test/OK,   test/NG     (+ train/NG)
+                          mvtec          : train/good, test/good, test/defect (+ train/defect)
+                                           (MVTec AD style, used by many anomaly detection programs,
+                                           e.g. SuperSimpleNet)
+    --train_ok, --test_ok, --test_ng, --train_ng PATH
                         Override single sub-folder names when your program expects others,
                         e.g. --train_ok train/ok --test_ok val/ok --test_ng val/ng.
+
+    --include_ng_in_train
+                        Supervised training: also put the NG images of the training samples (all samples
+                        except the test sample) and, with --train_aug include, their augmented copies into
+                        train/NG (default off: OK-only training). The test sample's NG images and their
+                        augmented copies are never used for training. Cannot be combined with
+                        --all_ng_in_test (training NG would also be test NG). With few defective samples,
+                        a fold trains on the defects of the remaining samples only: the test then shows
+                        whether the model recognises a defect it has never seen.
 
     --exclude_near_ng N Leave out of TRAINING the N OK frames directly before and after each NG frame
                         of the same sample and angle (default 0 = off). Augmented copies of those
@@ -72,7 +87,8 @@ OPTIONS
 
     --train_aug include|exclude
                         Whether augmented images of the training samples are used for training
-                        (default include). exclude = train on real images only.
+                        (default include; applies to OK and, with --include_ng_in_train, NG).
+                        exclude = train on real images only.
     --variant all|ROI|none|<name>
                         all (default): variants are not distinguished, every image is used and only
                         "aug" matters. ROI: only images whose suffix (without the aug part) is ROI.
@@ -129,9 +145,9 @@ def parse_name(stem: str) -> dict | None:
     return {"sample": int(m["sample"]), "angle": angle, "frame": frame, "variant": variant,
             "aug": aug.group(1) if aug else ""}
 IMAGE_EXT = {".png", ".bmp", ".jpg", ".jpeg", ".tif", ".tiff"}
-LAYOUTS = {
-    "okng": ("train/OK", "test/OK", "test/NG"),
-    "mvtec": ("train/good", "test/good", "test/defect"),
+LAYOUTS = {   # train OK, test OK, test NG, train NG (only with --include_ng_in_train)
+    "okng": ("train/OK", "test/OK", "test/NG", "train/NG"),
+    "mvtec": ("train/good", "test/good", "test/defect", "train/defect"),
 }
 
 
@@ -181,6 +197,9 @@ def main() -> None:
     p.add_argument("--train_ok", help="override: sub-folder for training OK images")
     p.add_argument("--test_ok", help="override: sub-folder for test OK images")
     p.add_argument("--test_ng", help="override: sub-folder for test NG images")
+    p.add_argument("--train_ng", help="override: sub-folder for training NG images (with --include_ng_in_train)")
+    p.add_argument("--include_ng_in_train", action="store_true",
+                   help="also put the NG images of the training samples (+ their augmented images) into training")
     p.add_argument("--all_ng_in_test", action="store_true", help="NG frames of all samples in every test set")
     p.add_argument("--exclude_near_ng", type=int, default=0, metavar="N",
                    help="leave out of training the N OK frames before/after each NG frame (same sample and angle)")
@@ -220,9 +239,13 @@ def main() -> None:
             print("Note: the images have different sizes. Check how your program resizes them (aspect ratio!).")
     except ImportError:
         pass
-    train_ok_dir, test_ok_dir, test_ng_dir = LAYOUTS[args.layout]
-    train_ok_dir, test_ok_dir, test_ng_dir = (args.train_ok or train_ok_dir, args.test_ok or test_ok_dir,
-                                              args.test_ng or test_ng_dir)
+    train_ok_dir, test_ok_dir, test_ng_dir, train_ng_dir = LAYOUTS[args.layout]
+    train_ok_dir, test_ok_dir, test_ng_dir, train_ng_dir = (
+        args.train_ok or train_ok_dir, args.test_ok or test_ok_dir, args.test_ng or test_ng_dir,
+        args.train_ng or train_ng_dir)
+    if args.include_ng_in_train and args.all_ng_in_test:
+        sys.exit("--include_ng_in_train and --all_ng_in_test cannot be combined: the NG images of the training "
+                 "samples would be in both the training and the test set (leakage).")
 
     # Overview
     samples = sorted({i["sample"] for i in ok + ng})
@@ -264,12 +287,16 @@ def main() -> None:
     args.out.mkdir(parents=True)
 
     rows = []
-    print(f"\n  {'fold':<10} {'train OK':>9} {'(aug)':>6} {'test OK':>8} {'test NG':>8}")
+    ng_cols = f" {'train NG':>9} {'(aug)':>6}" if args.include_ng_in_train else ""
+    print(f"\n  {'fold':<10} {'train OK':>9} {'(aug)':>6}{ng_cols} {'test OK':>8} {'test NG':>8}")
     for s in samples:
         fold = f"fold_{s}"
         plan = []
         plan += [(i, train_ok_dir, "train_ok") for i in ok if i["sample"] != s and id(i) not in near
                  and (not i["aug"] or args.train_aug == "include")]
+        if args.include_ng_in_train:   # NG of the OTHER samples only; never the test sample's NG or its augs
+            plan += [(i, train_ng_dir, "train_ng") for i in ng if i["sample"] != s
+                     and (not i["aug"] or args.train_aug == "include")]
         # test sets: real images only
         plan += [(i, test_ok_dir, "test_ok") for i in ok if i["sample"] == s and not i["aug"]]
         plan += [(i, test_ng_dir, "test_ng") for i in ng if (args.all_ng_in_test or i["sample"] == s)
@@ -285,8 +312,10 @@ def main() -> None:
                          "held_out": int(item["sample"] == s)})
         c = Counter(role for _, _, role in plan)
         n_aug_train = sum(1 for i, _, role in plan if role == "train_ok" and i["aug"])
+        n_aug_ng = sum(1 for i, _, role in plan if role == "train_ng" and i["aug"])
         note = "" if c["test_ng"] else "   <- no NG in test (sample without defect)"
-        print(f"  {fold:<10} {c['train_ok']:>9} {n_aug_train:>6} {c['test_ok']:>8} {c['test_ng']:>8}{note}")
+        ng_vals = f" {c['train_ng']:>9} {n_aug_ng:>6}" if args.include_ng_in_train else ""
+        print(f"  {fold:<10} {c['train_ok']:>9} {n_aug_train:>6}{ng_vals} {c['test_ok']:>8} {c['test_ng']:>8}{note}")
 
     with (args.out / "folds.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
@@ -295,8 +324,10 @@ def main() -> None:
     (args.out / "README.txt").write_text(
         "Leave-one-sample-out folds made by make_folds.py\n"
         f"source: {args.data.resolve()}\n"
-        f"layout: {train_ok_dir} | {test_ok_dir} | {test_ng_dir}\n"
-        f"variant: {args.variant}, train_aug: {args.train_aug}, all_ng_in_test: {args.all_ng_in_test}, exclude_near_ng: {args.exclude_near_ng}, "
+        f"layout: {train_ok_dir} | {test_ok_dir} | {test_ng_dir}"
+        + (f" | {train_ng_dir}" if args.include_ng_in_train else "") + "\n"
+        f"variant: {args.variant}, train_aug: {args.train_aug}, include_ng_in_train: {args.include_ng_in_train}, "
+        f"all_ng_in_test: {args.all_ng_in_test}, exclude_near_ng: {args.exclude_near_ng}, "
         f"link: {args.link}\n"
         "fold_<s>: trained on OK images of all samples except s, tested on the real (not augmented) images of sample s.\n"
         "folds.csv lists every file with its fold, role, sample, angle and frame.\n", encoding="utf-8")
