@@ -24,12 +24,26 @@ FILE NAMES
     The same sample number in OK and NG is the same physical sample: its frames showing the defect
     are in NG, its clean frames in OK.
 
+COMPANION FOLDERS  (e.g. NG_mask, NG_masked_image)
+    Folders next to OK and NG whose name starts with "NG_" are detected automatically. They hold one
+    file per NG image (a defect mask, a masked image ...). Each placed NG image takes its companion
+    files along into sibling folders of the same name:
+        data/NG/1_0_8_ROI.png  ->  fold_2/train/NG/1_0_8_ROI.png
+        data/NG_mask/1_0_8_ROI_mask.png        ->  fold_2/train/NG_mask/1_0_8_ROI_mask.png
+        data/NG_masked_image/1_0_8_ROI.png     ->  fold_2/train/NG_masked_image/1_0_8_ROI.png
+    Matching is by file name: the same name as the NG image, or the same name with extra words such
+    as _mask, _masked, _image, _gt, _label, _overlay (also for augmented images: 1_0_8_ROI_aug01_mask).
+    Companions follow their NG image everywhere: train/NG (with --include_ng_in_train) and test/NG.
+    NG images without a companion file are reported. See --companions.
+
 WHAT EACH FOLD CONTAINS
     fold_<s>/train/OK : OK images of all OTHER samples (+ their augmented images, see --train_aug)
     fold_<s>/train/NG : only with --include_ng_in_train: NG images of all OTHER samples
                         (+ their augmented images, see --train_aug)
     fold_<s>/test/OK  : real OK images of sample s
     fold_<s>/test/NG  : real NG images of sample s (empty for a sample without defect)
+    fold_<s>/<train|test>/NG_mask, NG_masked_image ... : the companion files of the NG images placed
+                        in that set (see COMPANION FOLDERS)
     - Augmented images are never put into a test set: a test must use real images.
     - Nothing from the test sample s is used for training: not its OK or NG images, not their
       augmented copies.
@@ -38,7 +52,8 @@ WHAT EACH FOLD CONTAINS
 
 OUTPUT
     <out>/fold_<s>/...   one dataset folder per sample (sub-folder names: --layout, --train_ok ...)
-    <out>/folds.csv      every placed file: fold, role (train_ok / train_ng / test_ok / test_ng), file, source,
+    <out>/folds.csv      every placed file: fold, role (train_ok / train_ng / test_ok / test_ng, and e.g.
+                         train_ng:NG_mask for companion files), file, source,
                          label, sample, angle, frame, variant, aug, held_out (1 = from the test sample)
     <out>/README.txt     the settings used
 
@@ -107,6 +122,10 @@ OPTIONS
                         How files are placed: copy (default; works for every program, also Windows
                         programs reading /mnt/c), hard (hard links: no extra disk space, same drive only),
                         sym (symbolic links: not readable by Windows programs).
+    --companions [FOLDER ...]
+                        Companion folders to carry along with the NG images (default: every folder named
+                        NG_* next to NG, e.g. NG_mask and NG_masked_image). Give names to choose
+                        (--companions NG_mask), or the option alone (--companions) for none.
     --force             Delete an existing, non-empty output folder first (otherwise the script stops).
 
 CHECKS PRINTED
@@ -114,6 +133,7 @@ CHECKS PRINTED
     - per sample: number of real / augmented OK and NG images and the angles found
     - image sizes (a note if they differ: check how your program resizes them)
     - frames that exist in both OK and NG (contradicting labels)
+    - companion folders found, and NG images without a companion file
     - folds without NG in the test set
 """
 
@@ -174,6 +194,35 @@ def scan(folder: Path, label: str) -> list[dict]:
     return items
 
 
+COMPANION_TOKENS = {"mask", "masks", "masked", "image", "images", "img", "gt", "label", "overlay"}
+
+
+def companion_key(info: dict) -> tuple:
+    """Matching key that ignores mask-type words in the suffix: 1_0_8_ROI_mask -> (1, 0, 8, 'ROI', '')."""
+    variant = "_".join(w for w in info["variant"].split("_") if w.lower() not in COMPANION_TOKENS) or "none"
+    return info["sample"], info["angle"], info["frame"], variant.lower(), info["aug"].lower()
+
+
+def index_companion(folder: Path) -> tuple[dict, dict]:
+    """Files of a companion folder (e.g. NG_mask), indexed by exact stem and by companion_key."""
+    by_stem, by_key = {}, {}
+    for p in sorted(folder.rglob("*")):
+        if p.is_file() and p.suffix.lower() in IMAGE_EXT:
+            by_stem[p.stem] = p
+            info = parse_name(p.stem)
+            if info:
+                by_key.setdefault(companion_key(info), p)
+    return by_stem, by_key
+
+
+def find_companions(root: Path, ng_dir: Path, names: list[str] | None) -> list[Path]:
+    """Folders next to NG holding per-NG-image files: given names, or all '<NG>_*' folders."""
+    if names is not None:
+        return [find_class_dir(root, n) for n in names]
+    prefix = ng_dir.name.lower() + "_"
+    return sorted(d for d in root.iterdir() if d.is_dir() and d.name.lower().startswith(prefix))
+
+
 def place(src: Path, dst: Path, mode: str) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
@@ -209,11 +258,16 @@ def main() -> None:
     p.add_argument("--train_aug", choices=["include", "exclude"], default="include",
                    help="use augmented images (suffix with 'aug') of the training samples for training (default include)")
     p.add_argument("--link", choices=["copy", "hard", "sym"], default="copy")
+    p.add_argument("--companions", nargs="*", default=None, metavar="FOLDER",
+                   help="folders next to NG with one file per NG image (masks ...). Default: all folders "
+                        "named <NG>_* (e.g. NG_mask, NG_masked_image). --companions with no name: none")
     p.add_argument("--force", action="store_true", help="delete an existing output folder first")
     args = p.parse_args()
 
     ok = scan(find_class_dir(args.data, args.ok_name), "OK")
-    ng = scan(find_class_dir(args.data, args.ng_name), "NG")
+    ng_dir = find_class_dir(args.data, args.ng_name)
+    ng = scan(ng_dir, "NG")
+    companions = {d.name: index_companion(d) for d in find_companions(args.data, ng_dir, args.companions)}
     variants = Counter(i["variant"] for i in ok + ng)
     listing = ", ".join(f"{v} ({n} files)" for v, n in sorted(variants.items()))
     if args.variant.lower() == "all":
@@ -287,6 +341,15 @@ def main() -> None:
     args.out.mkdir(parents=True)
 
     rows = []
+    missing = defaultdict(set)
+
+    def companion_of(item: dict, comp: tuple) -> Path | None:
+        by_stem, by_key = comp
+        return by_stem.get(item["path"].stem) or by_key.get(companion_key(item))
+
+    if companions:
+        print("\nCompanion folders (one file per NG image): " + ", ".join(
+            f"{n} ({len(c[0])} files)" for n, c in companions.items()))
     ng_cols = f" {'train NG':>9} {'(aug)':>6}" if args.include_ng_in_train else ""
     print(f"\n  {'fold':<10} {'train OK':>9} {'(aug)':>6}{ng_cols} {'test OK':>8} {'test NG':>8}")
     for s in samples:
@@ -302,21 +365,36 @@ def main() -> None:
         plan += [(i, test_ng_dir, "test_ng") for i in ng if (args.all_ng_in_test or i["sample"] == s)
                  and not i["aug"]]
         for item, sub, role in plan:
-            dst = args.out / fold / sub / item["path"].name
-            place(item["path"], dst, args.link)
-            rows.append({"fold": fold, "role": role, "file": dst.relative_to(args.out).as_posix(),
-                         "source": str(item["path"]), "label": item["label"], "sample": item["sample"],
-                         "angle": "" if item["angle"] is None else item["angle"],
-                         "frame": "" if item["frame"] is None else item["frame"],
-                         "variant": item["variant"], "aug": item["aug"],
-                         "held_out": int(item["sample"] == s)})
+            targets = [(item["path"], Path(sub), role)]
+            if item["label"] == "NG":
+                # companion files (mask, masked image ...) go next to the NG folder: train/NG -> train/NG_mask
+                for cname, comp in companions.items():
+                    src = companion_of(item, comp)
+                    if src is None:
+                        missing[cname].add(item["path"].name)
+                    else:
+                        targets.append((src, Path(sub).parent / cname, f"{role}:{cname}"))
+            for src, sub_dir, r in targets:
+                dst = args.out / fold / sub_dir / src.name
+                place(src, dst, args.link)
+                rows.append({"fold": fold, "role": r, "file": dst.relative_to(args.out).as_posix(),
+                             "source": str(src), "label": item["label"], "sample": item["sample"],
+                             "angle": "" if item["angle"] is None else item["angle"],
+                             "frame": "" if item["frame"] is None else item["frame"],
+                             "variant": item["variant"], "aug": item["aug"],
+                             "held_out": int(item["sample"] == s)})
         c = Counter(role for _, _, role in plan)
         n_aug_train = sum(1 for i, _, role in plan if role == "train_ok" and i["aug"])
         n_aug_ng = sum(1 for i, _, role in plan if role == "train_ng" and i["aug"])
         note = "" if c["test_ng"] else "   <- no NG in test (sample without defect)"
         ng_vals = f" {c['train_ng']:>9} {n_aug_ng:>6}" if args.include_ng_in_train else ""
-        print(f"  {fold:<10} {c['train_ok']:>9} {n_aug_train:>6}{ng_vals} {c['test_ok']:>8} {c['test_ng']:>8}{note}")
+        comp_note = (f"   (+ {sum(1 for r in rows if r['fold'] == fold and ':' in r['role'])} companion files)"
+                     if companions else "")
+        print(f"  {fold:<10} {c['train_ok']:>9} {n_aug_train:>6}{ng_vals} {c['test_ok']:>8} {c['test_ng']:>8}"
+              f"{note}{comp_note}")
 
+    for cname, names in missing.items():
+        print(f"Warning: {len(names)} placed NG image(s) have no file in {cname}/, e.g. {sorted(names)[:3]}")
     with (args.out / "folds.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
