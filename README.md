@@ -217,7 +217,8 @@ Other useful tools (no need to add them to the project; use them temporarily wit
 With very few physical samples, and frames that overlap (a long sample photographed while it moves),
 a random split leaks: neighbouring frames share pixels. Split by **sample** instead. `make_folds.py`
 creates one complete dataset folder per sample, for training programs that only accept a folder.
-File names start with the sample number (`1_-1_3_ROI.png`, `1_-1_3_ROI_aug01.png`); folders
+File names start with the sample ID (`1_-1_3_ROI.png`, `c1_-1_3_ROI_aug01.png`; any ID without `_`
+that contains a digit); folders
 `NG_mask/`, `NG_masked_image/` ... next to `NG/` are carried along with their NG images.
 
 ```bash

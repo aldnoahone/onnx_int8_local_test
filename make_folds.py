@@ -38,15 +38,19 @@ INPUT FOLDERS  (inside --data)
     NG_mask/, NG_masked_image/, ...   "companion" folders: one file per NG image (detected
                             automatically: every folder named NG_* that is not an aug folder)
     OK_aug/, NG_aug/ ...    optional: folders of augmented images (name contains "aug")
-    Sub-folders inside these are searched too. The same sample number in OK and NG is the same
+    Sub-folders inside these are searched too. The same sample ID in OK and NG is the same
     physical sample: its frames showing the defect are in NG, its clean frames in OK.
 
 FILE NAMES
-    Each name STARTS with the sample number:
+    Each name STARTS with the sample ID, followed by "_":
         1_-1_1_ROI.png          sample 1, angle -1, frame 1, variant ROI
         1_0_8_ROI_aug01.png     sample 1, angle 0, frame 8, variant ROI, augmented (aug01)
+        c1_-1_3_ROI.png         sample c1, angle -1, frame 3
         1_0_8_ROI_mask.png      (in NG_mask/) the mask of 1_0_8_ROI.png
-    - sample  : the first number. Folds are made by this number ONLY.
+    - sample  : everything before the first "_". Letters, digits and "-" with at least one digit:
+                1, 12, c1, C12, A-3. Folds are made by this ID ONLY (fold_1, fold_c1 ...). Upper/lower
+                case and leading zeros do not matter: C01 and c1 are the same sample; c1 and 1 are
+                DIFFERENT samples. An "_" inside the ID (c_1_0_3.png) is not supported.
     - angle, frame : the next two parts if they are numbers (angle may be negative). Used only by
                 --exclude_near_ng and the overview; names without them still work.
     - augmented : "aug" anywhere after the frame number, in any case and with or without a
@@ -74,7 +78,7 @@ OPTIONS
                         See TWO MODES. Default unsupervised.
     --test_samples 2,4,6
                         Make ONE fold with exactly these samples as the test set and all other samples as
-                        training, written to <out>/fold_2_4_6/ (numbers sorted; "2,4,6" or "2 4 6").
+                        training, written to <out>/fold_2_4_6/ (sorted; "2,4,6" or "2 4 6"; also c1,c3).
                         Works in both modes with the same rules: no image, aug or mask of samples 2, 4, 6
                         is used for training. In supervised mode at least one sample with NG images must
                         remain for training. Other folds already in <out> are kept: only fold_2_4_6 is
@@ -124,7 +128,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 IMAGE_EXT = {".png", ".bmp", ".jpg", ".jpeg", ".tif", ".tiff"}
-SAMPLE_RE = re.compile(r"^(?P<sample>\d+)(?:_(?P<rest>.*))?$")
+# sample ID = everything before the first "_": letters, digits, "-", with at least one digit (1, c1, A-12)
+SAMPLE_RE = re.compile(r"^(?!aug)(?P<sample>[a-z\-]*\d[a-z0-9\-]*)(?:_(?P<rest>.*))?$", re.IGNORECASE)
 AUG_RE = re.compile(r"[_\-]?(aug[a-z0-9]*)", re.IGNORECASE)
 COMPANION_TOKENS = {"mask", "masks", "masked", "image", "images", "img", "gt", "label", "labels", "overlay"}
 LAYOUTS = {   # train OK, train NG, test OK, test NG
@@ -133,8 +138,18 @@ LAYOUTS = {   # train OK, train NG, test OK, test NG
 }
 
 
+def sample_key(sample: str) -> str:
+    """Spelling-independent form: 'C01' and 'c1' are the same sample (otherwise it could leak)."""
+    return re.sub(r"\d+", lambda m: str(int(m.group())), sample.lower())
+
+
+def natural(sample: str) -> list:
+    """Sort key: 1, 2, 10, c1, c2, c10."""
+    return [(0, int(w), "") if w.isdigit() else (1, 0, w) for w in re.findall(r"\d+|\D+", sample_key(sample))]
+
+
 def parse_name(stem: str) -> dict | None:
-    """'1_-1_3_ROI_aug01' -> sample 1, angle -1, frame 3, variant 'ROI', aug 'aug01'."""
+    """'1_-1_3_ROI_aug01' -> sample '1', angle -1, frame 3, variant 'ROI', aug 'aug01'."""
     m = SAMPLE_RE.match(stem)
     if not m:
         return None
@@ -145,7 +160,8 @@ def parse_name(stem: str) -> dict | None:
     suffix = "_".join(parts)
     aug = AUG_RE.search(suffix)
     variant = AUG_RE.sub("", suffix).strip("_-") or "none"
-    return {"sample": int(m["sample"]), "angle": angle, "frame": frame, "variant": variant,
+    sample = m["sample"]
+    return {"sample": str(int(sample)) if sample.isdigit() else sample, "angle": angle, "frame": frame, "variant": variant,
             "aug": aug.group(1).lower() if aug else ""}
 
 
@@ -169,7 +185,7 @@ def scan(folder: Path, label: str, aug_folder: bool = False) -> tuple[list[dict]
 def companion_key(info: dict) -> tuple:
     """Key ignoring mask-type words: 1_0_8_ROI_mask -> (1, 0, 8, 'roi', '')."""
     words = [w for w in re.split(r"[_\-]", info["variant"]) if w and w.lower() not in COMPANION_TOKENS]
-    return info["sample"], info["angle"], info["frame"], ("_".join(words) or "none").lower(), info["aug"]
+    return sample_key(info["sample"]), info["angle"], info["frame"], ("_".join(words) or "none").lower(), info["aug"]
 
 
 def classify_folders(root: Path, ok_name: str, ng_name: str, companions: list[str] | None) -> dict:
@@ -271,7 +287,10 @@ def main() -> None:
         bad_ng += bad
     for name, bad in (("OK", bad_ok), ("NG", bad_ng)):
         if bad:
-            print(f"Warning: {len(bad)} {name} file(s) do not start with a sample number and are ignored, e.g. {bad[:3]}")
+            print(f"Warning: {len(bad)} {name} file(s) do not start with a sample ID and are ignored, e.g. {bad[:3]}")
+    spelling = {}                         # one spelling per sample: C01 / c1 -> the first one found
+    for i in ok + ng:
+        i["sample"] = spelling.setdefault(sample_key(i["sample"]), i["sample"])
     companions = {d.name: index_companion(d) for d in folders["companions"]}
 
     print(f"Mode: {args.mode}   (augmented images in training: {args.train_aug})")
@@ -309,7 +328,7 @@ def main() -> None:
               "(--mode supervised trains with them).")
 
     # ---- overview per sample
-    samples = sorted({i["sample"] for i in ok + ng})
+    samples = sorted({i["sample"] for i in ok + ng}, key=natural)
     print(f"\n  {'sample':>6}  {'OK real':>7}  {'OK aug':>6}  {'NG real':>7}  {'NG aug':>6}  angles")
     for s in samples:
         c = Counter((i["label"], bool(i["aug"])) for i in ok + ng if i["sample"] == s)
@@ -353,10 +372,10 @@ def main() -> None:
     if args.test_samples is None:
         folds = {f"fold_{s}": {s} for s in samples}
     else:
-        words = [w for a in args.test_samples for w in a.split(",") if w.strip()]
-        if not words or not all(w.strip().isdigit() for w in words):
-            sys.exit(f"--test_samples needs sample numbers, e.g. --test_samples 2,4,6 (got {args.test_samples})")
-        chosen = sorted({int(w) for w in words})
+        words = [w.strip() for a in args.test_samples for w in a.split(",") if w.strip()]
+        if not words:
+            sys.exit("--test_samples needs sample IDs, e.g. --test_samples 2,4,6 or --test_samples c1,c3")
+        chosen = sorted({spelling.get(sample_key(w), w) for w in words}, key=natural)
         unknown = [s for s in chosen if s not in samples]
         if unknown:
             sys.exit(f"--test_samples: no images of sample(s) {unknown}; available: {samples}")
@@ -365,7 +384,7 @@ def main() -> None:
             sys.exit("--test_samples: no sample with OK images is left for training.")
         if supervised and not any(i["sample"] in rest for i in ng):
             sys.exit(f"--test_samples: all samples with NG images are in the test set, so supervised training would "
-                     f"have no NG images. Samples with NG: {sorted({i['sample'] for i in ng})}")
+                     f"have no NG images. Samples with NG: {sorted({i['sample'] for i in ng}, key=natural)}")
         folds = {"fold_" + "_".join(map(str, chosen)): set(chosen)}
         print(f"\nOne fold: test samples {chosen}, training samples {rest}")
 
@@ -449,6 +468,9 @@ def main() -> None:
     # ---- checks
     print("\nChecks:")
     failed = False
+    if bad_ok or bad_ng:
+        print(f"  WARN  {len(bad_ok) + len(bad_ng)} image(s) were IGNORED because of their file name (see the first "
+              "warning) - they are in no fold")
 
     def check(passed: bool, text: str) -> None:
         nonlocal failed
